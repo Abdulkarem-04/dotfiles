@@ -1,0 +1,18 @@
+#!/bin/bash
+
+echo "🧹 Starting System Cleanup & Update..."
+
+# 1. Update all official and AUR packages
+yay -Syu
+
+# 2. Remove orphaned dependencies (software no longer needed)
+echo "🗑️ Removing orphaned packages..."
+yay -Yc --noconfirm
+
+# 3. Clean the package cache (keep only the latest version of packages)
+echo "🧽 Cleaning package cache..."
+yay -Sc --noconfirm
+
+# 4. Success Notification
+notify-send "System Janitor" "Arch Linux is fully updated and cleaned!" --icon=emblem-default
+echo "✨ Maintenance Complete!"
