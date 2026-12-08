@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import re
+import selectors
+import socket
+import subprocess
+import sys
+import time
+
+PREFS_LUA = pathlib.Path.home() / ".config/hypr/preferences.lua"
+
+
+def read_notif_mode() -> str:
+    try:
+        text = PREFS_LUA.read_text()
+        m = re.search(r'\bbar_notif_mode\s*=\s*"([^"]+)"', text)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "always"
+
+
+def is_cc_open() -> bool:
+    try:
+        out = subprocess.check_output(["hyprctl", "layers"], text=True)
+        return "swaync-control-center" in out
+    except Exception:
+        return False
+
+
+def main() -> None:
+    mode = read_notif_mode()
+    if mode == "hidden":
+        sys.stdout.write(json.dumps({"text": "", "tooltip": "", "class": "empty"}) + "\n")
+        sys.stdout.flush()
+        while True:
+            time.sleep(3600)
+
+    cc_open = is_cc_open()
+    unread = False
+    dnd = False
+
+    def emit() -> None:
+        if cc_open:
+            out = {"text": "󰂚", "tooltip": "Notifications (open)", "class": "open"}
+        elif dnd:
+            out = {"text": "󰂛", "tooltip": "Notifications (Do Not Disturb)", "class": "dnd"}
+        elif unread:
+            out = {"text": "󱅫", "tooltip": "Unread notifications - click to view", "class": "unread"}
+        elif mode == "badge":
+            out = {"text": "", "tooltip": "", "class": "empty"}
+        else:
+            out = {"text": "󰂚", "tooltip": "Notifications (Super + N)", "class": "normal"}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+
+    emit()
+
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sock_path = f"{xdg}/hypr/{sig}/.socket2.sock"
+
+    while True:
+        proc = None
+        hsock = None
+        sel = selectors.DefaultSelector()
+        try:
+            proc = subprocess.Popen(
+                ["swaync-client", "-swb"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            if proc.stdout:
+                os.set_blocking(proc.stdout.fileno(), False)
+                sel.register(proc.stdout, selectors.EVENT_READ, "swaync")
+
+            hsock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            hsock.connect(sock_path)
+            hsock.setblocking(False)
+            sel.register(hsock, selectors.EVENT_READ, "hypr")
+
+            hbuf = ""
+            sbuf = ""
+            while True:
+                for key, _ in sel.select(timeout=5.0):
+                    if key.data == "swaync" and proc.stdout:
+                        chunk = proc.stdout.read()
+                        if not chunk:
+                            raise RuntimeError("swaync stream ended")
+                        sbuf += chunk
+                        while "\n" in sbuf:
+                            line, sbuf = sbuf.split("\n", 1)
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                d = json.loads(line)
+                                c = d.get("class", "")
+                                if isinstance(c, list):
+                                    c = " ".join(c)
+                                dnd = "dnd" in c
+                                unread = "notification" in c
+                                emit()
+                            except Exception:
+                                pass
+                    elif key.data == "hypr" and hsock:
+                        data = hsock.recv(4096).decode("utf-8", errors="ignore")
+                        if not data:
+                            raise RuntimeError("hypr socket ended")
+                        hbuf += data
+                        while "\n" in hbuf:
+                            line, hbuf = hbuf.split("\n", 1)
+                            if "swaync-control-center" in line:
+                                if line.startswith("openlayer>>"):
+                                    cc_open = True
+                                    emit()
+                                elif line.startswith("closelayer>>"):
+                                    cc_open = False
+                                    emit()
+        except Exception:
+            time.sleep(1.5)
+            cc_open = is_cc_open()
+            emit()
+        finally:
+            try:
+                sel.close()
+            except Exception:
+                pass
+            if proc:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            if hsock:
+                try:
+                    hsock.close()
+                except Exception:
+                    pass
+
+
+if __name__ == "__main__":
+    main()

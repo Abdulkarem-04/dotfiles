@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Hypr Spotlight: fast GTK4 Layer-Shell app launcher, calculator, actions, and clipboard picker."""
+import ast
+import ctypes
+import json
+import math
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import warnings
+
+os.environ.setdefault("GSK_RENDERER", "gl")
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+ctypes.CDLL("libgtk4-layer-shell.so")
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Gtk4LayerShell
+
+HOME = pathlib.Path.home()
+THEME_STATE = HOME / ".config/theme/state.json"
+COLORS_CSS = HOME / ".config/theme/colors.css"
+FREQ_FILE = HOME / ".cache/hypr-spotlight-freq.json"
+
+BIN = HOME / ".local/bin"
+
+MATH_CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
+MATH_FUNCS = {"sqrt": math.sqrt, "abs": abs, "round": round}
+
+
+def _read_theme_mode() -> str:
+    try:
+        return json.loads(THEME_STATE.read_text()).get("mode", "dark")
+    except Exception:
+        return "dark"
+
+
+def _load_freq() -> dict[str, int]:
+    try:
+        d = json.loads(FREQ_FILE.read_text())
+        if isinstance(d, dict):
+            return {str(k): int(v) for k, v in d.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _bump_freq(key: str) -> None:
+    d = _load_freq()
+    d[key] = d.get(key, 0) + 1
+    try:
+        FREQ_FILE.parent.mkdir(parents=True, exist_ok=True)
+        FREQ_FILE.write_text(json.dumps(d))
+    except Exception:
+        pass
+
+
+def _eval_math_node(node: ast.AST) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_math_node(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.Name) and node.id in MATH_CONSTS:
+        return float(MATH_CONSTS[node.id])
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_math_node(node.operand)
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        if isinstance(node.op, ast.USub):
+            return -v
+        raise ValueError("unsupported unary op")
+    if isinstance(node, ast.BinOp):
+        a = _eval_math_node(node.left)
+        b = _eval_math_node(node.right)
+        if isinstance(node.op, ast.Add):
+            return a + b
+        if isinstance(node.op, ast.Sub):
+            return a - b
+        if isinstance(node.op, ast.Mult):
+            return a * b
+        if isinstance(node.op, ast.Div):
+            return a / b
+        if isinstance(node.op, ast.FloorDiv):
+            return a // b
+        if isinstance(node.op, ast.Mod):
+            return a % b
+        if isinstance(node.op, ast.Pow):
+            if abs(b) > 100:
+                raise ValueError("exponent too large")
+            return a ** b
+        raise ValueError("unsupported bin op")
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in MATH_FUNCS:
+        if len(node.args) != 1 or node.keywords:
+            raise ValueError("invalid call")
+        return float(MATH_FUNCS[node.func.id](_eval_math_node(node.args[0])))
+    raise ValueError("unsupported syntax")
+
+
+def try_eval_math(query: str) -> str | None:
+    q = query.strip()
+    if not q:
+        return None
+    explicit = q.startswith("=")
+    expr = q[1:].strip() if explicit else q
+    if not expr:
+        return None
+    if not explicit:
+        has_digit = any(ch.isdigit() for ch in expr)
+        has_op = any(ch in "+-*/%^(" for ch in expr) or "sqrt" in expr
+        if not (has_digit and has_op):
+            return None
+    expr = expr.replace("^", "**")
+    try:
+        tree = ast.parse(expr, mode="eval")
+        res = _eval_math_node(tree)
+        if not math.isfinite(res):
+            return None
+        if abs(res - round(res)) < 1e-11:
+            return str(int(round(res)))
+        return f"{res:.8f}".rstrip("0").rstrip(".")
+    except Exception:
+        return None
+
+
+def copy_text(txt: str) -> None:
+    try:
+        subprocess.run(["wl-copy"], input=txt.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+class SpotlightApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id="hypr.spotlight",
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.win: Gtk.Window | None = None
+        self.entry: Gtk.Entry | None = None
+        self.listbox: Gtk.ListBox | None = None
+        self.scroll: Gtk.ScrolledWindow | None = None
+        self.wipe_btn: Gtk.Button | None = None
+        self.btn_apps: Gtk.Button | None = None
+        self.btn_clip: Gtk.Button | None = None
+        self.mode = "apps"
+        self.held = False
+        self.row_actions: dict[Gtk.ListBoxRow, object] = {}
+        self._apps_cache: list[tuple[Gio.DesktopAppInfo, str, str, str]] = []
+        self._clip_cache: list[tuple[str, str, bool]] = []
+
+        self.css_provider = Gtk.CssProvider()
+        display = Gdk.Display.get_default()
+        if display:
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                self.css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        args = [a.lower() for a in command_line.get_arguments()[1:]]
+        if "--daemon" in args:
+            if not self.held:
+                self.hold()
+                self.held = True
+            self._ensure_window()
+            return 0
+
+        if "--close" in args:
+            self.hide_spotlight()
+            return 0
+
+        target = "clipboard" if "--clipboard" in args else "apps"
+        if self.win is not None and self.win.is_visible():
+            if self.mode == target or "--toggle" in args and target == "apps":
+                self.hide_spotlight()
+            else:
+                self.show_spotlight(target)
+        else:
+            self.show_spotlight(target)
+        return 0
+
+    def do_activate(self) -> None:
+        self.show_spotlight("apps")
+
+    def _refresh_theme(self) -> None:
+        mode = _read_theme_mode()
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if mode == "dark" else Adw.ColorScheme.FORCE_LIGHT
+        )
+        css = ""
+        if COLORS_CSS.exists():
+            css += f'@import url("file://{COLORS_CSS}");\n'
+        css += """
+        @define-color accent_bg_color @accent;
+        @define-color accent_color @accent;
+        @define-color accent_fg_color @on_accent;
+
+        window.spot-win {
+            background: transparent;
+        }
+        .spot-card {
+            background-color: @bg_base;
+            border: 1px solid @border_subtle;
+            border-radius: 16px;
+            padding: 12px;
+            color: @fg_primary;
+        }
+        .spot-top {
+            background-color: @bg_surface;
+            border: 1px solid @border_subtle;
+            border-radius: 11px;
+            padding: 6px 10px;
+        }
+        entry.spot-entry {
+            background: transparent;
+            border: none;
+            box-shadow: none;
+            outline: none;
+            color: @fg_primary;
+            font-size: 15px;
+            min-height: 28px;
+        }
+        .mode-btn {
+            border-radius: 8px;
+            padding: 4px 10px;
+            font-size: 11.5px;
+            font-weight: 500;
+            color: @fg_secondary;
+            background: transparent;
+        }
+        .mode-btn:hover {
+            background-color: @bg_hover;
+            color: @fg_primary;
+        }
+        .mode-btn.active {
+            background-color: @accent;
+            color: @on_accent;
+            font-weight: 600;
+        }
+        list.spot-list {
+            background: transparent;
+        }
+        list.spot-list > row {
+            border-radius: 10px;
+            padding: 6px 10px;
+            margin: 2px 0;
+            transition: background-color 0.12s ease;
+        }
+        list.spot-list > row:hover {
+            background-color: @bg_hover;
+        }
+        list.spot-list > row:selected {
+            background-color: @accent_soft;
+            outline: 1px solid @accent;
+        }
+        .res-title {
+            color: @fg_primary;
+            font-weight: 600;
+            font-size: 13.5px;
+        }
+        .res-sub {
+            color: @fg_muted;
+            font-size: 11.5px;
+        }
+        .res-badge {
+            background-color: @bg_elevated;
+            border: 1px solid @border_subtle;
+            border-radius: 6px;
+            padding: 2px 7px;
+            font-size: 10.5px;
+            color: @fg_secondary;
+        }
+        """
+        self.css_provider.load_from_string(css)
+
+    def _ensure_window(self) -> None:
+        if self.win is not None:
+            return
+        if not self.held:
+            self.hold()
+            self.held = True
+
+        self.win = Gtk.Window(application=self, title="Spotlight")
+        self.win.add_css_class("spot-win")
+        self.win.set_decorated(False)
+
+        Gtk4LayerShell.init_for_window(self.win)
+        Gtk4LayerShell.set_namespace(self.win, "hypr-spotlight")
+        Gtk4LayerShell.set_layer(self.win, Gtk4LayerShell.Layer.OVERLAY)
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(self.win, edge, True)
+        Gtk4LayerShell.set_exclusive_zone(self.win, -1)
+        Gtk4LayerShell.set_keyboard_mode(self.win, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.win.add_controller(key_ctrl)
+
+        overlay = Gtk.Overlay(hexpand=True, vexpand=True)
+        backdrop = Gtk.Box(hexpand=True, vexpand=True)
+        click_bg = Gtk.GestureClick()
+        click_bg.connect("pressed", lambda *_args: self.hide_spotlight())
+        backdrop.add_controller(click_bg)
+        overlay.set_child(backdrop)
+
+        card = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=10,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.START,
+            margin_top=140,
+            width_request=600,
+        )
+        card.add_css_class("spot-card")
+        overlay.add_overlay(card)
+        self.win.set_child(overlay)
+
+        # Search input + mode switcher bar
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top.add_css_class("spot-top")
+        top.append(Gtk.Image.new_from_icon_name("system-search-symbolic"))
+
+        self.entry = Gtk.Entry(hexpand=True)
+        self.entry.add_css_class("spot-entry")
+        self.entry.connect("changed", lambda _e: self._populate())
+        self.entry.connect("activate", lambda _e: self._activate_selected())
+        top.append(self.entry)
+
+        self.wipe_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Wipe clipboard history")
+        self.wipe_btn.add_css_class("flat")
+        self.wipe_btn.add_css_class("mode-btn")
+        self.wipe_btn.set_visible(False)
+        self.wipe_btn.connect("clicked", self._wipe_clipboard)
+        top.append(self.wipe_btn)
+
+        self.btn_apps = Gtk.Button(label="Apps")
+        self.btn_apps.add_css_class("flat")
+        self.btn_apps.add_css_class("mode-btn")
+        self.btn_apps.connect("clicked", lambda _b: self.show_spotlight("apps"))
+        top.append(self.btn_apps)
+
+        self.btn_clip = Gtk.Button(label="Clipboard")
+        self.btn_clip.add_css_class("flat")
+        self.btn_clip.add_css_class("mode-btn")
+        self.btn_clip.connect("clicked", lambda _b: self.show_spotlight("clipboard"))
+        top.append(self.btn_clip)
+        card.append(top)
+
+        self.scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            min_content_height=180,
+            max_content_height=390,
+            propagate_natural_height=True,
+        )
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.listbox.add_css_class("spot-list")
+        self.listbox.connect("row-activated", self._on_row_activated)
+        self.scroll.set_child(self.listbox)
+        card.append(self.scroll)
+
+        threading.Thread(target=self._watch_workspace, daemon=True).start()
+
+    def _watch_workspace(self) -> None:
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        if not sig:
+            return
+        xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        sock_path = f"{xdg}/hypr/{sig}/.socket2.sock"
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(sock_path)
+                    buf = ""
+                    while True:
+                        chunk = s.recv(4096).decode("utf-8", errors="ignore")
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            if line.startswith(("workspace>>", "activespecial>>")):
+                                if self.win and self.win.is_visible():
+                                    GLib.idle_add(self.hide_spotlight)
+            except Exception:
+                time.sleep(2.0)
+
+    def _on_key_pressed(self, _ctrl, keyval: int, _kc: int, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.hide_spotlight()
+            return True
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_Tab):
+            self._move_selection(1)
+            return True
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_ISO_Left_Tab):
+            self._move_selection(-1)
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self._activate_selected()
+            return True
+        return False
+
+    def _move_selection(self, delta: int) -> None:
+        if self.listbox is None:
+            return
+        cur = self.listbox.get_selected_row()
+        if cur is None:
+            first = self.listbox.get_row_at_index(0)
+            if first is not None:
+                self.listbox.select_row(first)
+            return
+        idx = cur.get_index() + delta
+        nxt = self.listbox.get_row_at_index(max(0, idx))
+        if nxt is not None:
+            self.listbox.select_row(nxt)
+            if self.scroll is not None:
+                adj = self.scroll.get_vadjustment()
+                alloc = nxt.get_allocation()
+                if alloc.y < adj.get_value():
+                    adj.set_value(alloc.y)
+                elif alloc.y + alloc.height > adj.get_value() + adj.get_page_size():
+                    adj.set_value(alloc.y + alloc.height - adj.get_page_size())
+
+    def _activate_selected(self) -> None:
+        if self.listbox is None:
+            return
+        row = self.listbox.get_selected_row()
+        if row is None:
+            row = self.listbox.get_row_at_index(0)
+        if row is not None:
+            fn = self.row_actions.get(row)
+            if fn:
+                fn()
+
+    def _on_row_activated(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        fn = self.row_actions.get(row)
+        if fn:
+            fn()
+
+    def _reload_apps_cache(self) -> None:
+        items = []
+        for info in Gio.DesktopAppInfo.get_all():
+            try:
+                if info.get_nodisplay() or not info.should_show():
+                    continue
+                did = info.get_id() or ""
+                name = info.get_display_name() or info.get_name() or ""
+                desc = info.get_description() or ""
+                kws = " ".join(info.get_keywords() or [])
+                if not name:
+                    continue
+                items.append((info, did, name, f"{desc} {kws}".lower()))
+            except Exception:
+                pass
+        self._apps_cache = items
+
+    def _reload_clip_cache(self) -> None:
+        self._clip_cache = []
+        try:
+            raw = subprocess.check_output(["cliphist", "list"], text=True, stderr=subprocess.DEVNULL)
+            for line in raw.splitlines()[:65]:
+                if not line.strip():
+                    continue
+                if "\t" in line:
+                    _, prev = line.split("\t", 1)
+                else:
+                    prev = line
+                is_img = prev.strip().startswith("[[ binary data")
+                clean = "Image clip (copied bitmap)" if is_img else " ".join(prev.split())
+                if len(clean) > 84:
+                    clean = clean[:81] + "..."
+                self._clip_cache.append((line, clean, is_img))
+        except Exception:
+            pass
+
+    def show_spotlight(self, mode: str = "apps") -> None:
+        self._ensure_window()
+        self._refresh_theme()
+        self.mode = mode if mode in ("apps", "clipboard") else "apps"
+
+        assert self.btn_apps is not None and self.btn_clip is not None
+        assert self.wipe_btn is not None and self.entry is not None and self.win is not None
+
+        if self.mode == "apps":
+            self.btn_apps.add_css_class("active")
+            self.btn_clip.remove_css_class("active")
+            self.wipe_btn.set_visible(False)
+            self.entry.set_placeholder_text("Search apps, = math, ? web, or > commands...")
+            self._reload_apps_cache()
+        else:
+            self.btn_clip.add_css_class("active")
+            self.btn_apps.remove_css_class("active")
+            self.wipe_btn.set_visible(True)
+            self.entry.set_placeholder_text("Filter clipboard history...")
+            self._reload_clip_cache()
+
+        self.entry.set_text("")
+        self._populate()
+        self.win.present()
+        self.entry.grab_focus()
+
+    def hide_spotlight(self) -> bool:
+        if self.win is not None and self.win.is_visible():
+            self.win.hide()
+        return True
+
+    def _wipe_clipboard(self, _b) -> None:
+        subprocess.run(["cliphist", "wipe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._reload_clip_cache()
+        self._populate()
+
+    def _add_row(
+        self,
+        title: str,
+        subtitle: str,
+        icon: Gio.Icon | str | None,
+        action,
+        badge: str = "",
+    ) -> None:
+        assert self.listbox is not None
+        row = Gtk.ListBoxRow()
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+
+        if isinstance(icon, Gio.Icon):
+            img = Gtk.Image.new_from_gicon(icon)
+        elif isinstance(icon, str):
+            img = Gtk.Image.new_from_icon_name(icon)
+        else:
+            img = Gtk.Image.new_from_icon_name("application-x-executable-symbolic")
+        img.set_pixel_size(28)
+        box.append(img)
+
+        txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
+        tl = Gtk.Label(label=title, halign=Gtk.Align.START)
+        tl.add_css_class("res-title")
+        tl.set_ellipsize(3)
+        tl.set_max_width_chars(46)
+        txt.append(tl)
+        if subtitle:
+            sl = Gtk.Label(label=subtitle, halign=Gtk.Align.START)
+            sl.add_css_class("res-sub")
+            sl.set_ellipsize(3)
+            sl.set_max_width_chars(54)
+            txt.append(sl)
+        box.append(txt)
+
+        if badge:
+            bl = Gtk.Label(label=badge, valign=Gtk.Align.CENTER)
+            bl.add_css_class("res-badge")
+            box.append(bl)
+
+        row.set_child(box)
+        self.row_actions[row] = action
+        self.listbox.append(row)
+
+    def _launch_cmd(self, cmd: list[str], key: str = "") -> None:
+        if key:
+            _bump_freq(key)
+        self.hide_spotlight()
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _launch_app(self, info: Gio.DesktopAppInfo, did: str) -> None:
+        _bump_freq(f"app:{did}")
+        self.hide_spotlight()
+        try:
+            display = Gdk.Display.get_default()
+            ctx = display.get_app_launch_context() if display else None
+            info.launch([], ctx)
+        except Exception:
+            pass
+
+    def _builtin_actions(self) -> list[tuple[str, str, str, object]]:
+        return [
+            ("Arch Hub", "Open Wi-Fi, Bluetooth, Sound, and Power", "view-grid-symbolic", lambda: self._launch_cmd([str(BIN / "arch-hub"), "toggle"], "act:archhub")),
+            ("Settings", "Customize theme, bar, windows, cursor, and idle", "emblem-system-symbolic", lambda: self._launch_cmd([str(BIN / "hypr-settings")], "act:settings")),
+            ("Wallpapers", "Open wallpaper gallery picker", "preferences-desktop-wallpaper-symbolic", lambda: self._launch_cmd([str(BIN / "hypr-settings"), "--wallpapers"], "act:wallpapers")),
+            ("Toggle Dark / Light Mode", "Switch entire desktop between dark and light", "weather-clear-night-symbolic", lambda: self._launch_cmd([str(BIN / "hypr-theme"), "mode", "toggle"], "act:darklight")),
+            ("Wi-Fi Settings", "Switch networks or scan nearby Wi-Fi", "network-wireless-symbolic", lambda: self._launch_cmd([str(BIN / "arch-hub"), "wifi"], "act:wifi")),
+            ("Bluetooth Settings", "Pair or connect Bluetooth devices", "bluetooth-symbolic", lambda: self._launch_cmd([str(BIN / "arch-hub"), "bluetooth"], "act:bt")),
+            ("Sound Settings", "Switch speakers/headphones and volume", "audio-volume-high-symbolic", lambda: self._launch_cmd([str(BIN / "arch-hub"), "sound"], "act:sound")),
+            ("Power Profiles", "Switch Power Saver / Balanced / Performance", "battery-good-symbolic", lambda: self._launch_cmd([str(BIN / "arch-hub"), "power"], "act:power")),
+            ("Clipboard History", "Browse and paste previous clipboard items", "edit-paste-symbolic", lambda: self.show_spotlight("clipboard")),
+            ("Lock Screen", "Lock screen with Hyprlock", "system-lock-screen-symbolic", lambda: self._launch_cmd(["sh", "-c", "pidof hyprlock || hyprlock"], "act:lock")),
+            ("Suspend", "Put laptop to sleep", "media-playback-pause-symbolic", lambda: self._launch_cmd(["systemctl", "suspend"], "act:suspend")),
+            ("Reboot", "Restart system", "system-reboot-symbolic", lambda: self._launch_cmd(["systemctl", "reboot"], "act:reboot")),
+            ("Shut Down", "Power off laptop", "system-shutdown-symbolic", lambda: self._launch_cmd(["systemctl", "poweroff"], "act:poweroff")),
+        ]
+
+    def _populate(self) -> None:
+        if self.listbox is None or self.entry is None:
+            return
+        child = self.listbox.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.listbox.remove(child)
+            child = nxt
+        self.row_actions.clear()
+
+        raw_q = self.entry.get_text()
+        q = raw_q.strip().lower()
+
+        if self.mode == "clipboard":
+            shown = 0
+            for raw_line, clean, is_img in self._clip_cache:
+                if q and q not in clean.lower():
+                    continue
+                icon = "image-x-generic-symbolic" if is_img else "edit-paste-symbolic"
+
+                def paste_item(ln: str = raw_line) -> None:
+                    self.hide_spotlight()
+                    try:
+                        decoded = subprocess.check_output(["cliphist", "decode"], input=(ln + "\n").encode("utf-8"))
+                        subprocess.run(["wl-copy"], input=decoded, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except Exception:
+                        pass
+
+                self._add_row(clean, "Image item" if is_img else "Clipboard text", icon, paste_item, "Copy")
+                shown += 1
+                if shown >= 35:
+                    break
+            if shown == 0:
+                self._add_row("No clipboard items found", "Copy text or screenshots to populate history", "edit-paste-symbolic", lambda: None)
+            first = self.listbox.get_row_at_index(0)
+            if first:
+                self.listbox.select_row(first)
+            return
+
+        # Apps / Omnibox Mode
+        math_res = try_eval_math(raw_q)
+        if math_res is not None:
+            self._add_row(
+                f"= {math_res}",
+                f"Result for {raw_q.strip().lstrip('=') .strip()} - press Enter to copy",
+                "accessories-calculator-symbolic",
+                lambda r=math_res: (copy_text(r), self.hide_spotlight()),
+                "Copy",
+            )
+
+        if q.startswith("?") and len(q) > 1:
+            term = raw_q.strip()[1:].strip()
+            self._add_row(
+                f'Search Web for "{term}"',
+                "Open search in default browser",
+                "web-browser-symbolic",
+                lambda t=term: self._launch_cmd(["xdg-open", "https://www.google.com/search?q=" + urllib.parse.quote(t)]),
+                "Web",
+            )
+
+        actions = self._builtin_actions()
+        if q.startswith(">"):
+            aq = q[1:].strip()
+            for title, sub, icon, fn in actions:
+                if not aq or aq in title.lower() or aq in sub.lower():
+                    self._add_row(title, sub, icon, fn, "Action")
+            first = self.listbox.get_row_at_index(0)
+            if first:
+                self.listbox.select_row(first)
+            return
+
+        freq = _load_freq()
+        scored_apps: list[tuple[int, int, str, Gio.DesktopAppInfo, str, str]] = []
+        for info, did, name, meta in self._apps_cache:
+            if not q and did.startswith("msedge-") and did.endswith("-Default.desktop"):
+                continue
+            nl = name.lower()
+            if not q:
+                score = 10
+            elif nl.startswith(q):
+                score = 100
+            elif any(w.startswith(q) for w in nl.split()):
+                score = 80
+            elif q in nl:
+                score = 60
+            elif q in meta or q in did.lower():
+                score = 30
+            else:
+                continue
+            scored_apps.append((score, freq.get(f"app:{did}", 0), nl, info, did, name))
+
+        scored_apps.sort(key=lambda x: (-x[0], -x[1], x[2]))
+
+        for _sc, _fr, _nl, info, did, name in scored_apps[:14]:
+            desc = info.get_description() or ""
+            gicon = info.get_icon()
+            self._add_row(name, desc, gicon, lambda i=info, d=did: self._launch_app(i, d), "App")
+
+        if q:
+            for title, sub, icon, fn in actions:
+                if q in title.lower():
+                    self._add_row(title, sub, icon, fn, "Action")
+
+        if q and not q.startswith("?") and len(q) >= 2 and math_res is None:
+            term = raw_q.strip()
+            self._add_row(
+                f'Search Web for "{term}"',
+                "Open in default browser",
+                "web-browser-symbolic",
+                lambda t=term: self._launch_cmd(["xdg-open", "https://www.google.com/search?q=" + urllib.parse.quote(t)]),
+                "Web",
+            )
+
+        if self.listbox.get_row_at_index(0) is None:
+            self._add_row("No matching results", "Try an app name, math expression, or ? search", "system-search-symbolic", lambda: None)
+
+        first = self.listbox.get_row_at_index(0)
+        if first:
+            self.listbox.select_row(first)
+
+
+if __name__ == "__main__":
+    GLib.set_prgname("hypr-spotlight")
+    app = SpotlightApp()
+    sys.exit(app.run(sys.argv))

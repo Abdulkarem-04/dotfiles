@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+import json
+import time
+
+
+def read_cpu() -> tuple[int, int]:
+    with open("/proc/stat") as f:
+        parts = [int(x) for x in f.readline().split()[1:]]
+    idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+    return idle, sum(parts)
+
+
+def read_mem_pct() -> int:
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            info[k.strip()] = int(v.strip().split()[0])
+    total = info.get("MemTotal", 1)
+    avail = info.get("MemAvailable", total)
+    return int(round((total - avail) * 100.0 / total))
+
+
+i1, t1 = read_cpu()
+time.sleep(0.25)
+i2, t2 = read_cpu()
+dt = max(1, t2 - t1)
+cpu_pct = int(round((1.0 - (i2 - i1) / dt) * 100.0))
+mem_pct = read_mem_pct()
+
+parts = []
+if cpu_pct >= 80:
+    parts.append(f" {cpu_pct}%")
+if mem_pct >= 85:
+    parts.append(f" {mem_pct}%")
+
+if parts:
+    print(json.dumps({
+        "text": "  ".join(parts),
+        "tooltip": f"High load - CPU: {cpu_pct}% | RAM: {mem_pct}% (click for btop)",
+        "class": "warning",
+    }))
+else:
+    print(json.dumps({"text": "", "class": "normal"}))

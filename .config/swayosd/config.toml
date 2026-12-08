@@ -1,0 +1,8 @@
+[server]
+style = "/home/dezba/.config/swayosd/style.css"
+top_margin = 0.86
+max_volume = 100
+min_brightness = 2
+show_percentage = true
+keyboard_backlight = true
+duration = 900

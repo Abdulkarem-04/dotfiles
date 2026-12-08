@@ -1,0 +1,195 @@
+@import "../theme/colors.css";
+
+* {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 11.5px;
+    font-weight: 500;
+    border: none;
+    border-radius: 0;
+    min-height: 0;
+}
+
+window#waybar {
+    background: transparent;
+    color: @fg_primary;
+}
+
+/* Pill containers (single island or three-zone pills) */
+#island,
+#left-pill,
+#center-pill,
+#right-pill {
+    background-color: @bg_base;
+    border: 1px solid @border_subtle;
+    border-radius: 999px;
+    padding: 2px 6px;
+}
+
+/* Arch Hub trigger */
+#custom-arch-hub {
+    padding: 1px 10px 1px 9px;
+    margin: 2px 3px 2px 1px;
+    border-radius: 999px;
+    color: @fg_primary;
+    font-size: 13px;
+    background: transparent;
+    transition: all 0.18s ease;
+}
+
+#custom-arch-hub:hover {
+    background-color: @accent_soft;
+}
+
+#custom-arch-hub.open {
+    background-color: @accent;
+    color: @on_accent;
+}
+
+/* Workspaces */
+#workspaces {
+    padding: 0 2px;
+}
+
+#workspaces button {
+    padding: 1px 8px;
+    margin: 2px 1px;
+    border-radius: 999px;
+    color: @fg_muted;
+    background: transparent;
+    transition: all 0.18s ease;
+}
+
+#workspaces button:hover {
+    color: @fg_primary;
+    background-color: @accent_soft;
+}
+
+#workspaces button.active {
+    color: @on_accent;
+    background-color: @accent;
+    font-weight: 700;
+}
+
+#workspaces button.urgent {
+    color: @on_urgent;
+    background-color: @urgent;
+}
+
+/* Zero width when empty or normal */
+#custom-minimized.empty,
+#custom-load.normal,
+#custom-notif.empty {
+    padding: 0;
+    margin: 0;
+}
+
+#custom-minimized.active,
+#mpris,
+#custom-load.warning {
+    padding: 0 7px;
+    color: @fg_secondary;
+}
+
+#tray {
+    padding: 0 2px;
+    color: @fg_secondary;
+}
+
+#custom-minimized.active {
+    color: @accent;
+    font-weight: 600;
+}
+
+#mpris {
+    color: @fg_primary;
+}
+
+/* Always-present functional status controls */
+#network,
+#bluetooth,
+#pulseaudio,
+#battery {
+    padding: 0 8px;
+    margin: 2px 1px;
+    border-radius: 999px;
+    color: @fg_secondary;
+    background: transparent;
+    transition: all 0.16s ease;
+}
+
+#network:hover,
+#bluetooth:hover,
+#pulseaudio:hover,
+#battery:hover {
+    background-color: @accent_soft;
+    color: @fg_primary;
+}
+
+#network.disconnected,
+#network.disabled,
+#bluetooth.off,
+#bluetooth.disabled,
+#pulseaudio.muted,
+#custom-notif.dnd {
+    color: @fg_muted;
+}
+
+#custom-load.warning,
+#battery.critical:not(.charging) {
+    color: @urgent;
+    font-weight: 600;
+}
+
+#battery.charging,
+#battery.plugged {
+    color: @accent;
+}
+
+/* Clock & Notification Bell */
+#clock {
+    padding: 0 8px;
+    margin: 2px 1px;
+    border-radius: 999px;
+    color: @fg_primary;
+    font-weight: 600;
+    transition: all 0.16s ease;
+}
+
+#clock:hover {
+    background-color: @accent_soft;
+}
+
+#custom-notif {
+    padding: 1px 9px 1px 8px;
+    margin: 2px 1px;
+    border-radius: 999px;
+    color: @fg_secondary;
+    background: transparent;
+    transition: all 0.16s ease;
+}
+
+#custom-notif:hover {
+    background-color: @accent_soft;
+    color: @fg_primary;
+}
+
+#custom-notif.unread {
+    color: @accent;
+}
+
+#custom-notif.open {
+    background-color: @accent;
+    color: @on_accent;
+}
+
+tooltip {
+    background-color: @bg_surface;
+    border: 1px solid @border_subtle;
+    border-radius: 10px;
+    color: @fg_primary;
+}
+
+tooltip label {
+    color: @fg_primary;
+    padding: 5px 8px;
+}

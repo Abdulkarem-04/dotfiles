@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+
+def emit() -> None:
+    try:
+        raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True)
+        clients = json.loads(raw)
+        hidden = [
+            c for c in clients
+            if c.get("workspace", {}).get("name") == "special:minimized"
+        ]
+        n = len(hidden)
+        if n > 0:
+            titles = ", ".join((c.get("class") or "app") for c in hidden[:4])
+            out = {
+                "text": f"󰘸  {n}",
+                "tooltip": f"{n} minimized ({titles}) - click to view",
+                "class": "active",
+            }
+        else:
+            out = {"text": "", "tooltip": "", "class": "empty"}
+    except Exception:
+        out = {"text": "", "tooltip": "", "class": "empty"}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    emit()
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sock_path = f"{xdg}/hypr/{sig}/.socket2.sock"
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(sock_path)
+                buf = ""
+                while True:
+                    chunk = s.recv(4096).decode("utf-8", errors="ignore")
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        ev = line.split(">>", 1)[0]
+                        if ev in (
+                            "movewindow",
+                            "movewindowv2",
+                            "openwindow",
+                            "closewindow",
+                            "activespecial",
+                        ):
+                            emit()
+        except Exception:
+            time.sleep(2)
+            emit()
+
+
+if __name__ == "__main__":
+    main()

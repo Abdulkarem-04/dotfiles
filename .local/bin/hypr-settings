@@ -1,0 +1,1032 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import threading
+import warnings
+
+os.environ.setdefault("GSK_RENDERER", "gl")
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+from PIL import Image
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HOME = pathlib.Path.home()
+PREFS_LUA = HOME / ".config/hypr/preferences.lua"
+HYPRIDLE_CONF = HOME / ".config/hypr/hypridle.conf"
+KITTY_CONF = HOME / ".config/kitty/kitty.conf"
+THEME_STATE = HOME / ".config/theme/state.json"
+COLORS_CSS = HOME / ".config/theme/colors.css"
+WALL_DIR = HOME / "Pictures/wallheaven"
+THUMB_DIR = HOME / ".cache/hypr-wall-thumbs"
+HYPR_THEME_BIN = HOME / ".local/bin/hypr-theme"
+WAYBAR_GEN_BIN = HOME / ".local/bin/hypr-waybar-gen"
+
+DEFAULT_PREFS = {
+    "gaps_in": 4,
+    "gaps_out": 10,
+    "border_size": 1,
+    "rounding": 10,
+    "blur_enabled": True,
+    "blur_size": 6,
+    "blur_passes": 3,
+    "animations_enabled": True,
+    "animation_speed": 1.0,
+    "resize_on_border": True,
+    "natural_scroll": False,
+    "tap_to_click": True,
+    "tap_and_drag": True,
+    "sensitivity": 0.0,
+    "cursor_theme": "Bibata-Modern-Ice",
+    "cursor_size": 20,
+    "kitty_font_size": 9.5,
+    "kitty_opacity": 0.90,
+    "glass_enabled": True,
+    "glass_opacity_active": 0.92,
+    "glass_opacity_inactive": 0.88,
+    "glass_apps": [
+        "org.kde.dolphin",
+        "org.pulseaudio.pavucontrol",
+        "blueman-manager",
+        "nm-connection-editor",
+        "nwg-displays",
+        "nwg-look",
+        "floating-btop",
+        "hypr.settings",
+        "hypr.shortcuts",
+    ],
+    "bar_position": "top",
+    "bar_layout": "island",
+    "bar_spacing": 8,
+    "bar_show_hub": True,
+    "bar_show_workspaces": True,
+    "bar_show_minimized": True,
+    "bar_show_media": True,
+    "bar_show_tray": True,
+    "bar_show_wifi": True,
+    "bar_show_bluetooth": True,
+    "bar_show_sound": True,
+    "bar_show_battery": True,
+    "bar_wifi_ssid": False,
+    "bar_sound_pct": False,
+    "bar_battery_pct": True,
+    "bar_clock_format": "24h_date",
+    "bar_notif_mode": "always",
+    "waybar_start_hidden": False,
+    "osd_only_when_bar_hidden": True,
+    "idle_dim_sec": 150,
+    "idle_lock_sec": 300,
+    "idle_dpms_sec": 330,
+    "idle_sleep_sec": 1800,
+}
+
+SCHEMES = [
+    ("scheme-tonal-spot", "Balanced (50/50 Crisp)"),
+    ("scheme-fidelity", "Vivid (True to Image)"),
+    ("scheme-neutral", "Muted (Soft Tint)"),
+]
+
+TRANSITIONS = [
+    ("fade", "Smooth Fade"),
+    ("wipe", "Angled Wipe"),
+    ("grow", "Center Grow"),
+    ("simple", "Simple Crossfade"),
+    ("none", "Instant Cut"),
+]
+
+
+def load_prefs() -> dict:
+    prefs = dict(DEFAULT_PREFS)
+    prefs["glass_apps"] = list(DEFAULT_PREFS["glass_apps"])
+    if not PREFS_LUA.exists():
+        return prefs
+    text = PREFS_LUA.read_text()
+    for k, default in DEFAULT_PREFS.items():
+        if k == "glass_apps":
+            m = re.search(r"glass_apps\s*=\s*\{([^}]*)\}", text, re.S)
+            if m:
+                prefs["glass_apps"] = re.findall(r'"([^"]+)"', m.group(1))
+            continue
+        m = re.search(rf"\b{k}\s*=\s*([^\n,]+)", text)
+        if not m:
+            continue
+        raw = m.group(1).strip()
+        if isinstance(default, bool):
+            prefs[k] = raw == "true"
+        elif isinstance(default, int):
+            try:
+                prefs[k] = int(float(raw))
+            except ValueError:
+                pass
+        elif isinstance(default, float):
+            try:
+                prefs[k] = float(raw)
+            except ValueError:
+                pass
+        elif isinstance(default, str):
+            prefs[k] = raw.strip('"')
+    return prefs
+
+
+def save_prefs(prefs: dict) -> None:
+    PREFS_LUA.parent.mkdir(parents=True, exist_ok=True)
+    apps_lua = ",\n".join(f'        "{a}"' for a in prefs["glass_apps"])
+    lines = [
+        "-- User-editable Hyprland & Rice preferences (managed by hypr-settings)",
+        "return {",
+        f"    gaps_in = {int(prefs['gaps_in'])},",
+        f"    gaps_out = {int(prefs['gaps_out'])},",
+        f"    border_size = {int(prefs['border_size'])},",
+        f"    rounding = {int(prefs['rounding'])},",
+        f"    blur_enabled = {'true' if prefs['blur_enabled'] else 'false'},",
+        f"    blur_size = {int(prefs['blur_size'])},",
+        f"    blur_passes = {int(prefs['blur_passes'])},",
+        f"    animations_enabled = {'true' if prefs['animations_enabled'] else 'false'},",
+        f"    animation_speed = {float(prefs['animation_speed']):.2f},",
+        f"    resize_on_border = {'true' if prefs['resize_on_border'] else 'false'},",
+        f"    natural_scroll = {'true' if prefs['natural_scroll'] else 'false'},",
+        f"    tap_to_click = {'true' if prefs['tap_to_click'] else 'false'},",
+        f"    tap_and_drag = {'true' if prefs['tap_and_drag'] else 'false'},",
+        f"    sensitivity = {float(prefs['sensitivity']):.2f},",
+        f'    cursor_theme = "{prefs["cursor_theme"]}",',
+        f"    cursor_size = {int(prefs['cursor_size'])},",
+        f"    kitty_font_size = {float(prefs['kitty_font_size']):.1f},",
+        f"    kitty_opacity = {float(prefs['kitty_opacity']):.2f},",
+        f"    glass_enabled = {'true' if prefs['glass_enabled'] else 'false'},",
+        f"    glass_opacity_active = {float(prefs['glass_opacity_active']):.2f},",
+        f"    glass_opacity_inactive = {float(prefs['glass_opacity_inactive']):.2f},",
+        "    glass_apps = {",
+        apps_lua,
+        "    },",
+        f'    bar_position = "{prefs["bar_position"]}",',
+        f'    bar_layout = "{prefs["bar_layout"]}",',
+        f"    bar_spacing = {int(prefs['bar_spacing'])},",
+        f"    bar_show_hub = {'true' if prefs['bar_show_hub'] else 'false'},",
+        f"    bar_show_workspaces = {'true' if prefs['bar_show_workspaces'] else 'false'},",
+        f"    bar_show_minimized = {'true' if prefs['bar_show_minimized'] else 'false'},",
+        f"    bar_show_media = {'true' if prefs['bar_show_media'] else 'false'},",
+        f"    bar_show_tray = {'true' if prefs['bar_show_tray'] else 'false'},",
+        f"    bar_show_wifi = {'true' if prefs['bar_show_wifi'] else 'false'},",
+        f"    bar_show_bluetooth = {'true' if prefs['bar_show_bluetooth'] else 'false'},",
+        f"    bar_show_sound = {'true' if prefs['bar_show_sound'] else 'false'},",
+        f"    bar_show_battery = {'true' if prefs['bar_show_battery'] else 'false'},",
+        f"    bar_wifi_ssid = {'true' if prefs['bar_wifi_ssid'] else 'false'},",
+        f"    bar_sound_pct = {'true' if prefs['bar_sound_pct'] else 'false'},",
+        f"    bar_battery_pct = {'true' if prefs['bar_battery_pct'] else 'false'},",
+        f'    bar_clock_format = "{prefs["bar_clock_format"]}",',
+        f'    bar_notif_mode = "{prefs["bar_notif_mode"]}",',
+        f"    waybar_start_hidden = {'true' if prefs['waybar_start_hidden'] else 'false'},",
+        f"    osd_only_when_bar_hidden = {'true' if prefs['osd_only_when_bar_hidden'] else 'false'},",
+        f"    idle_dim_sec = {int(prefs['idle_dim_sec'])},",
+        f"    idle_lock_sec = {int(prefs['idle_lock_sec'])},",
+        f"    idle_dpms_sec = {int(prefs['idle_dpms_sec'])},",
+        f"    idle_sleep_sec = {int(prefs['idle_sleep_sec'])},",
+        "}",
+        "",
+    ]
+    PREFS_LUA.write_text("\n".join(lines))
+
+
+def write_kitty_conf(prefs: dict) -> None:
+    KITTY_CONF.parent.mkdir(parents=True, exist_ok=True)
+    KITTY_CONF.write_text(
+        f"""# Kitty terminal configuration
+font_family JetBrainsMono Nerd Font
+font_size {float(prefs['kitty_font_size']):.1f}
+
+window_padding_width 8
+background_opacity {float(prefs['kitty_opacity']):.2f}
+cursor_shape beam
+confirm_os_window_close -1
+
+include colors.conf
+"""
+    )
+    p = subprocess.run(["pidof", "kitty"], capture_output=True, text=True)
+    if p.returncode == 0 and p.stdout.strip():
+        for pid in p.stdout.strip().split():
+            subprocess.run(["kill", "-SIGUSR1", pid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def write_hypridle_conf(prefs: dict) -> None:
+    dim = int(prefs["idle_dim_sec"])
+    lock = int(prefs["idle_lock_sec"])
+    dpms = int(prefs["idle_dpms_sec"])
+    slp = int(prefs["idle_sleep_sec"])
+    HYPRIDLE_CONF.write_text(
+        f"""# Hypridle configuration
+
+general {{
+    lock_cmd = pidof hyprlock || hyprlock
+    before_sleep_cmd = loginctl lock-session
+    after_sleep_cmd = hyprctl dispatch 'hl.dsp.dpms({{action = "on"}})'
+}}
+
+listener {{
+    timeout = {dim}
+    on-timeout = brightnessctl -s set 10%
+    on-resume = brightnessctl -r
+}}
+
+listener {{
+    timeout = {dim}
+    on-timeout = brightnessctl -sd dell::kbd_backlight set 0
+    on-resume = brightnessctl -rd dell::kbd_backlight
+}}
+
+listener {{
+    timeout = {lock}
+    on-timeout = loginctl lock-session
+}}
+
+listener {{
+    timeout = {dpms}
+    on-timeout = hyprctl dispatch 'hl.dsp.dpms({{action = "off"}})'
+    on-resume = hyprctl dispatch 'hl.dsp.dpms({{action = "on"}})'
+}}
+
+listener {{
+    timeout = {slp}
+    on-timeout = systemctl suspend-then-hibernate
+}}
+"""
+    )
+    subprocess.run(["pkill", "-x", "hypridle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        ["hyprctl", "dispatch", 'hl.dsp.exec_cmd("hypridle")'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def reload_hypr() -> None:
+    subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def load_theme_state() -> dict:
+    if THEME_STATE.exists():
+        try:
+            return json.loads(THEME_STATE.read_text())
+        except Exception:
+            pass
+    return {
+        "wallpaper": "",
+        "mode": "dark",
+        "dynamic": True,
+        "scheme": "scheme-tonal-spot",
+        "transition": "fade",
+    }
+
+
+def list_cursor_themes() -> list[str]:
+    themes = set()
+    for base in (
+        pathlib.Path("/usr/share/icons"),
+        HOME / ".icons",
+        HOME / ".local/share/icons",
+    ):
+        if base.is_dir():
+            for d in base.iterdir():
+                if (d / "cursors").is_dir():
+                    themes.add(d.name)
+    return sorted(themes) or ["Bibata-Modern-Ice"]
+
+
+def list_running_classes() -> list[str]:
+    try:
+        raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True)
+        clients = json.loads(raw)
+        return sorted({c.get("class", "") for c in clients if c.get("class")})
+    except Exception:
+        return []
+
+
+def list_wallpapers() -> list[pathlib.Path]:
+    if not WALL_DIR.is_dir():
+        return []
+    exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+    candidates = []
+    for f in WALL_DIR.rglob("*"):
+        if f.is_file() and f.suffix.lower() in exts:
+            try:
+                st = f.stat()
+                candidates.append((max(st.st_mtime_ns, st.st_ctime_ns), st.st_mtime_ns, st.st_size, f))
+            except OSError:
+                pass
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    seen: set[tuple[str, int]] = set()
+    result: list[pathlib.Path] = []
+    for _latest_ns, _mtime_ns, size, path in candidates:
+        sig = (path.name, size)
+        if sig not in seen:
+            seen.add(sig)
+            result.append(path)
+    return result
+
+
+def make_thumbnail(src: pathlib.Path) -> pathlib.Path:
+    THUMB_DIR.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1(f"{src}:{src.stat().st_mtime_ns}".encode()).hexdigest()[:16]
+    dst = THUMB_DIR / f"{key}.jpg"
+    if not dst.exists():
+        with Image.open(src) as im:
+            im = im.convert("RGB")
+            w, h = im.size
+            target_ratio = 16 / 9
+            cur_ratio = w / max(1, h)
+            if cur_ratio > target_ratio:
+                nw = int(h * target_ratio)
+                left = (w - nw) // 2
+                im = im.crop((left, 0, left + nw, h))
+            else:
+                nh = int(w / target_ratio)
+                top = (h - nh) // 2
+                im = im.crop((0, top, w, top + nh))
+            im = im.resize((240, 135), Image.Resampling.LANCZOS)
+            im.save(dst, "JPEG", quality=86)
+    return dst
+
+
+class SettingsApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id="hypr.settings",
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.win: Adw.PreferencesWindow | None = None
+        self.start_page = "theme"
+        self.css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            self.css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        args = command_line.get_arguments()[1:]
+        if "--wallpapers" in args:
+            self.start_page = "theme"
+        self.activate()
+        return 0
+
+    def _refresh_app_theme(self) -> None:
+        st = load_theme_state()
+        mode = st.get("mode", "dark")
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if mode == "dark" else Adw.ColorScheme.FORCE_LIGHT
+        )
+        css = ""
+        if COLORS_CSS.exists():
+            css += f'@import url("file://{COLORS_CSS}");\n'
+            css += """
+            @define-color accent_bg_color @accent;
+            @define-color accent_color @accent;
+            @define-color accent_fg_color @on_accent;
+            """
+        css += """
+        .wall-card {
+            padding: 4px;
+            border-radius: 10px;
+            border: 2px solid transparent;
+        }
+        .wall-card.selected {
+            border-color: @accent_bg_color;
+        }
+        .wall-pic {
+            border-radius: 7px;
+        }
+        """
+        self.css_provider.load_from_string(css)
+
+    def do_activate(self) -> None:
+        self._refresh_app_theme()
+        if self.win is not None:
+            if self.start_page:
+                self.win.set_visible_page_name(self.start_page)
+            self.win.present()
+            return
+
+        self.prefs = load_prefs()
+        self.tstate = load_theme_state()
+
+        self.win = Adw.PreferencesWindow(
+            application=self,
+            title="Settings",
+            search_enabled=True,
+        )
+        self.win.set_default_size(920, 650)
+        self.win.connect("close-request", self._on_close)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect(
+            "key-pressed",
+            lambda _c, kv, _kc, _st: (self.win.close() or True) if kv == Gdk.KEY_Escape else False,
+        )
+        self.win.add_controller(key_ctrl)
+
+        self._build_theme_page()
+        self._build_bar_page()
+        self._build_windows_page()
+        self._build_input_page()
+        self._build_power_page()
+        self._build_tools_page()
+
+        if self.start_page:
+            self.win.set_visible_page_name(self.start_page)
+        self.win.present()
+
+    def _on_close(self, *_args) -> bool:
+        self.win = None
+        return False
+
+    def _run_theme_async(self, args: list[str]) -> None:
+        def worker() -> None:
+            subprocess.run([str(HYPR_THEME_BIN), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.idle_add(self._refresh_app_theme)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---- PAGE 1: THEME & WALLPAPERS ----
+    def _build_theme_page(self) -> None:
+        page = Adw.PreferencesPage(
+            name="theme",
+            title="Theme",
+            icon_name="preferences-desktop-wallpaper-symbolic",
+        )
+
+        grp = Adw.PreferencesGroup(title="Appearance &amp; Color Palette")
+
+        dark_row = Adw.SwitchRow(
+            title="Dark Mode",
+            subtitle="Switch surfaces, GTK, Qt, Kitty, and overlays between dark and light",
+            active=(self.tstate.get("mode", "dark") == "dark"),
+        )
+        dark_row.connect(
+            "notify::active",
+            lambda r, _p: self._run_theme_async(["mode", "dark" if r.get_active() else "light"]),
+        )
+        grp.add(dark_row)
+
+        dyn_row = Adw.SwitchRow(
+            title="Dynamic Wallpaper Colors",
+            subtitle="Extract muted palette from wallpaper; off uses pure monochrome gray",
+            active=bool(self.tstate.get("dynamic", True)),
+        )
+        grp.add(dyn_row)
+
+        scheme_names = Gtk.StringList.new([label for _, label in SCHEMES])
+        cur_scheme = self.tstate.get("scheme", "scheme-tonal-spot")
+        scheme_idx = next((i for i, (k, _) in enumerate(SCHEMES) if k == cur_scheme), 0)
+        scheme_row = Adw.ComboRow(
+            title="Dynamic Palette Style",
+            subtitle="Controls saturation when Dynamic Wallpaper Colors is enabled",
+            model=scheme_names,
+            selected=scheme_idx,
+            sensitive=bool(self.tstate.get("dynamic", True)),
+        )
+        scheme_row.connect(
+            "notify::selected",
+            lambda r, _p: self._run_theme_async(["scheme", SCHEMES[r.get_selected()][0]]),
+        )
+        dyn_row.connect(
+            "notify::active",
+            lambda r, _p: (
+                scheme_row.set_sensitive(r.get_active()),
+                self._run_theme_async(["dynamic", "on" if r.get_active() else "off"]),
+            ),
+        )
+        grp.add(scheme_row)
+
+        trans_names = Gtk.StringList.new([label for _, label in TRANSITIONS])
+        cur_trans = self.tstate.get("transition", "fade")
+        trans_idx = next((i for i, (k, _) in enumerate(TRANSITIONS) if k == cur_trans), 0)
+        trans_row = Adw.ComboRow(
+            title="Wallpaper Transition",
+            subtitle="Animation played by awww when switching wallpapers",
+            model=trans_names,
+            selected=trans_idx,
+        )
+
+        def on_trans(r, _p) -> None:
+            st = load_theme_state()
+            st["transition"] = TRANSITIONS[r.get_selected()][0]
+            THEME_STATE.write_text(json.dumps(st, indent=2) + "\n")
+
+        trans_row.connect("notify::selected", on_trans)
+        grp.add(trans_row)
+        page.add(grp)
+
+        # Wallpaper Grid
+        wgrp = Adw.PreferencesGroup(
+            title="Wallpapers",
+            description=f"{WALL_DIR} (sorted by newest modified or added)",
+        )
+        hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        refresh_wall_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Rescan folder")
+        refresh_wall_btn.add_css_class("flat")
+        refresh_wall_btn.connect("clicked", lambda _b: self._reload_wallpapers())
+        folder_btn = Gtk.Button(label="Open Folder")
+        folder_btn.add_css_class("flat")
+        folder_btn.connect(
+            "clicked",
+            lambda _b: subprocess.Popen(["dolphin", str(WALL_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+        )
+        hdr_box.append(refresh_wall_btn)
+        hdr_box.append(folder_btn)
+        wgrp.set_header_suffix(hdr_box)
+
+        self.wall_flow = Gtk.FlowBox(
+            max_children_per_line=3,
+            min_children_per_line=2,
+            selection_mode=Gtk.SelectionMode.NONE,
+            homogeneous=True,
+            column_spacing=8,
+            row_spacing=8,
+        )
+        wgrp.add(self.wall_flow)
+        page.add(wgrp)
+        self.win.add(page)
+
+        self.wall_buttons: dict[str, Gtk.Button] = {}
+        threading.Thread(target=self._load_wallpapers_bg, daemon=True).start()
+
+    def _reload_wallpapers(self) -> None:
+        child = self.wall_flow.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.wall_flow.remove(child)
+            child = nxt
+        self.wall_buttons.clear()
+        threading.Thread(target=self._load_wallpapers_bg, daemon=True).start()
+
+    def _load_wallpapers_bg(self) -> None:
+        cur = load_theme_state().get("wallpaper", "")
+        walls = list_wallpapers()
+        wall_strs = {str(p) for p in walls}
+        cur_name = pathlib.Path(cur).name if cur else ""
+        for path in walls:
+            try:
+                thumb = make_thumbnail(path)
+                is_cur = (str(path) == cur) or (cur not in wall_strs and path.name == cur_name)
+                GLib.idle_add(self._add_wall_tile, path, thumb, is_cur)
+            except Exception:
+                pass
+
+    def _add_wall_tile(self, wall_path: pathlib.Path, thumb_path: pathlib.Path, is_cur: bool) -> bool:
+        btn = Gtk.Button()
+        btn.add_css_class("flat")
+        btn.add_css_class("wall-card")
+        if is_cur:
+            btn.add_css_class("selected")
+        btn.set_tooltip_text(wall_path.name)
+
+        pic = Gtk.Picture.new_for_filename(str(thumb_path))
+        pic.set_size_request(210, 118)
+        pic.set_can_shrink(True)
+        pic.add_css_class("wall-pic")
+        btn.set_child(pic)
+
+        def on_pick(_b: Gtk.Button, p: str = str(wall_path)) -> None:
+            for other_p, other_b in self.wall_buttons.items():
+                if other_p == p:
+                    other_b.add_css_class("selected")
+                else:
+                    other_b.remove_css_class("selected")
+            self._run_theme_async(["wallpaper", p])
+
+        btn.connect("clicked", on_pick)
+        self.wall_buttons[str(wall_path)] = btn
+        self.wall_flow.append(btn)
+        return False
+
+    def _apply_bar(self) -> None:
+        save_prefs(self.prefs)
+
+        def worker() -> None:
+            subprocess.run(
+                [str(WAYBAR_GEN_BIN), "--reload"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _combo_row(
+        self,
+        title: str,
+        subtitle: str,
+        key: str,
+        options: list[tuple[str, str]],
+        custom_cb=None,
+    ) -> Adw.ComboRow:
+        cur = self.prefs.get(key, options[0][0])
+        idx = next((i for i, (k, _) in enumerate(options) if k == cur), 0)
+        row = Adw.ComboRow(
+            title=GLib.markup_escape_text(title),
+            subtitle=GLib.markup_escape_text(subtitle),
+            model=Gtk.StringList.new([lbl for _, lbl in options]),
+            selected=idx,
+        )
+
+        def on_sel(r, _p) -> None:
+            self.prefs[key] = options[r.get_selected()][0]
+            if custom_cb:
+                custom_cb()
+            else:
+                save_prefs(self.prefs)
+                reload_hypr()
+
+        row.connect("notify::selected", on_sel)
+        return row
+
+    # ---- PAGE 2: BAR & OSD ----
+    def _build_bar_page(self) -> None:
+        page = Adw.PreferencesPage(
+            name="bar",
+            title="Bar",
+            icon_name="view-continuous-symbolic",
+        )
+
+        lgrp = Adw.PreferencesGroup(title="Layout &amp; Behavior")
+        tog_row = Adw.ActionRow(title="Toggle Top Bar Visibility", subtitle="Shortcut: Super + B")
+        tog_btn = Gtk.Button(label="Show / Hide", valign=Gtk.Align.CENTER)
+        tog_btn.connect(
+            "clicked",
+            lambda _b: subprocess.Popen([str(HOME / ".local/bin/hypr-bar-toggle")]),
+        )
+        tog_row.add_suffix(tog_btn)
+        lgrp.add(tog_row)
+
+        lgrp.add(self._combo_row(
+            "Bar Style",
+            "Switch between a single centered pill or three-zone layout",
+            "bar_layout",
+            [
+                ("island", "Single Centered Pill (Dynamic Island)"),
+                ("zones", "Three-Zone Bar (Left, Center, Right)"),
+            ],
+            custom_cb=self._apply_bar,
+        ))
+        lgrp.add(self._combo_row(
+            "Bar Position",
+            "Dock Waybar along the top or bottom edge",
+            "bar_position",
+            [("top", "Top"), ("bottom", "Bottom")],
+            custom_cb=self._apply_bar,
+        ))
+        lgrp.add(self._spin_row(
+            "Icon Spacing",
+            "Horizontal padding around bar status icons (px)",
+            "bar_spacing",
+            4,
+            14,
+            1,
+            0,
+            custom_cb=self._apply_bar,
+        ))
+        lgrp.add(self._switch_row("Start Bar Hidden on Login", "Keep bar tucked away at startup", "waybar_start_hidden"))
+        lgrp.add(
+            self._switch_row(
+                "OSD Only When Bar Hidden",
+                "Show SwayOSD pop-ups only while Waybar is hidden (off = always show OSD)",
+                "osd_only_when_bar_hidden",
+                custom_cb=self._sync_osd_cache,
+            )
+        )
+        page.add(lgrp)
+
+        vgrp = Adw.PreferencesGroup(title="Visible Bar Items")
+        for title, sub, key in (
+            ("Arch Hub Button", "Arch logo trigger at left of bar", "bar_show_hub"),
+            ("Workspaces", "Workspace pills (1, 2, 3...)", "bar_show_workspaces"),
+            ("Wi-Fi", "Clickable Wi-Fi status icon", "bar_show_wifi"),
+            ("Bluetooth", "Clickable Bluetooth status icon", "bar_show_bluetooth"),
+            ("Sound", "Volume icon (scroll to adjust, click for mixer)", "bar_show_sound"),
+            ("Battery", "Battery indicator and Power Modes trigger", "bar_show_battery"),
+            ("Active Media", "Currently playing track title", "bar_show_media"),
+            ("Minimized Drawer Badge", "Count of windows hidden via Super + H", "bar_show_minimized"),
+            ("System Tray", "Background app tray icons", "bar_show_tray"),
+        ):
+            vgrp.add(self._switch_row(title, sub, key, custom_cb=self._apply_bar))
+        page.add(vgrp)
+
+        dgrp = Adw.PreferencesGroup(title="Labels, Clock &amp; Notifications")
+        dgrp.add(self._switch_row("Show Wi-Fi Network Name", "Display connected SSID beside Wi-Fi icon", "bar_wifi_ssid", custom_cb=self._apply_bar))
+        dgrp.add(self._switch_row("Show Volume Percentage", "Display numeric volume beside speaker icon", "bar_sound_pct", custom_cb=self._apply_bar))
+        dgrp.add(self._switch_row("Show Battery Percentage", "Display numeric charge level beside battery icon", "bar_battery_pct", custom_cb=self._apply_bar))
+        dgrp.add(self._combo_row(
+            "Clock Format",
+            "Date and time layout shown on the bar",
+            "bar_clock_format",
+            [
+                ("24h_date", "24-hour + Date"),
+                ("12h_date", "12-hour AM/PM + Date"),
+                ("24h_only", "24-hour Time Only"),
+                ("12h_only", "12-hour Time Only"),
+                ("24h_sec", "24-hour + Seconds"),
+            ],
+            custom_cb=self._apply_bar,
+        ))
+        dgrp.add(self._combo_row(
+            "Notification Icon",
+            "Visibility of the bell button next to the clock",
+            "bar_notif_mode",
+            [
+                ("always", "Always Show Bell"),
+                ("badge", "Only When Unread or DND"),
+                ("hidden", "Hidden (Click Clock)"),
+            ],
+            custom_cb=self._apply_bar,
+        ))
+        page.add(dgrp)
+        self.win.add(page)
+
+    # ---- PAGE 3: WINDOWS & GLASS ----
+    def _build_windows_page(self) -> None:
+        page = Adw.PreferencesPage(
+            name="windows",
+            title="Windows",
+            icon_name="preferences-system-windows-symbolic",
+        )
+
+        lgrp = Adw.PreferencesGroup(title="Layout &amp; Borders")
+        lgrp.add(self._spin_row("Inner Gaps", "Space between tiled windows (px)", "gaps_in", 0, 24, 1, 0))
+        lgrp.add(self._spin_row("Outer Gaps", "Screen edge margin (px)", "gaps_out", 0, 36, 1, 0))
+        lgrp.add(self._spin_row("Border Width", "Window outline thickness (px)", "border_size", 0, 4, 1, 0))
+        lgrp.add(self._spin_row("Corner Rounding", "Window corner radius (px)", "rounding", 0, 24, 1, 0))
+        lgrp.add(self._switch_row("Resize on Border", "Tap-and-drag window borders or gaps to resize", "resize_on_border"))
+        page.add(lgrp)
+
+        bgrp = Adw.PreferencesGroup(title="Blur, Animations &amp; Terminal")
+        bgrp.add(self._switch_row("Frosted Blur", "Blur wallpaper and windows behind translucent surfaces", "blur_enabled"))
+        bgrp.add(self._spin_row("Blur Radius", "Blur kernel size", "blur_size", 1, 16, 1, 0))
+        bgrp.add(self._spin_row("Blur Passes", "Higher is smoother (3 recommended)", "blur_passes", 1, 5, 1, 0))
+        bgrp.add(self._switch_row("Animations", "Enable window, workspace, and layer transitions", "animations_enabled"))
+        bgrp.add(self._spin_row("Animation Speed", "Multiplier (1.0 = default, higher = faster)", "animation_speed", 0.5, 2.5, 0.1, 1))
+        bgrp.add(self._spin_row("Kitty Font Size", "Terminal font size (pt)", "kitty_font_size", 7.0, 16.0, 0.5, 1, kitty=True))
+        bgrp.add(self._spin_row("Kitty Opacity", "Terminal background opacity", "kitty_opacity", 0.50, 1.00, 0.02, 2, kitty=True))
+        page.add(bgrp)
+
+        # Per-App Glass Manager
+        self.glass_grp = Adw.PreferencesGroup(
+            title="Per-App Frosted Glass",
+            description="Browsers, videos, and IDEs stay 100% solid unless listed below",
+        )
+        self.glass_grp.add(self._switch_row("Enable App Glass", "Apply translucency to selected app classes", "glass_enabled"))
+        self.glass_grp.add(self._spin_row("Active App Opacity", "Focused window opacity", "glass_opacity_active", 0.60, 1.00, 0.02, 2))
+        self.glass_grp.add(self._spin_row("Inactive App Opacity", "Unfocused window opacity", "glass_opacity_inactive", 0.60, 1.00, 0.02, 2))
+
+        # Running apps picker
+        self.running_model = Gtk.StringList.new([])
+        self.running_combo = Adw.ComboRow(
+            title="Add Open App",
+            subtitle="Pick from currently open windows",
+            model=self.running_model,
+        )
+        add_btn = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
+        add_btn.connect("clicked", self._on_add_running_glass)
+        ref_btn = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER)
+        ref_btn.add_css_class("flat")
+        ref_btn.connect("clicked", lambda _b: self._refresh_running_combo())
+        self.running_combo.add_suffix(ref_btn)
+        self.running_combo.add_suffix(add_btn)
+        self.glass_grp.add(self.running_combo)
+
+        entry_row = Adw.EntryRow(title="Add Custom App Class (press Enter)")
+        entry_row.set_show_apply_button(True)
+        entry_row.connect("apply", self._on_add_custom_glass)
+        self.glass_grp.add(entry_row)
+
+        self.glass_rows: list[Adw.ActionRow] = []
+        page.add(self.glass_grp)
+        self.win.add(page)
+
+        self._refresh_running_combo()
+        self._rebuild_glass_rows()
+
+    def _refresh_running_combo(self) -> None:
+        existing = set(self.prefs["glass_apps"])
+        avail = [c for c in list_running_classes() if c not in existing]
+        self.running_classes = avail
+        self.running_combo.set_model(Gtk.StringList.new(avail if avail else ["(No unlisted open apps)"]))
+
+    def _rebuild_glass_rows(self) -> None:
+        for r in self.glass_rows:
+            self.glass_grp.remove(r)
+        self.glass_rows.clear()
+
+        for cls in list(self.prefs["glass_apps"]):
+            row = Adw.ActionRow(title=GLib.markup_escape_text(cls))
+            rm = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+            rm.add_css_class("flat")
+            rm.connect("clicked", self._make_remove_glass(cls))
+            row.add_suffix(rm)
+            self.glass_grp.add(row)
+            self.glass_rows.append(row)
+
+    def _make_remove_glass(self, cls: str):
+        def handler(_b) -> None:
+            if cls in self.prefs["glass_apps"]:
+                self.prefs["glass_apps"].remove(cls)
+                save_prefs(self.prefs)
+                reload_hypr()
+                self._rebuild_glass_rows()
+                self._refresh_running_combo()
+        return handler
+
+    def _on_add_running_glass(self, _b) -> None:
+        if not getattr(self, "running_classes", []):
+            return
+        idx = self.running_combo.get_selected()
+        if 0 <= idx < len(self.running_classes):
+            cls = self.running_classes[idx]
+            if cls not in self.prefs["glass_apps"]:
+                self.prefs["glass_apps"].append(cls)
+                save_prefs(self.prefs)
+                reload_hypr()
+                self._rebuild_glass_rows()
+                self._refresh_running_combo()
+
+    def _on_add_custom_glass(self, entry: Adw.EntryRow) -> None:
+        cls = entry.get_text().strip()
+        if cls and cls not in self.prefs["glass_apps"]:
+            self.prefs["glass_apps"].append(cls)
+            entry.set_text("")
+            save_prefs(self.prefs)
+            reload_hypr()
+            self._rebuild_glass_rows()
+            self._refresh_running_combo()
+
+    # ---- PAGE 3: INPUT, CURSOR & BAR ----
+    def _build_input_page(self) -> None:
+        page = Adw.PreferencesPage(
+            name="input",
+            title="Input",
+            icon_name="input-mouse-symbolic",
+        )
+
+        cgrp = Adw.PreferencesGroup(title="Cursor")
+        cthemes = list_cursor_themes()
+        cur_ct = self.prefs.get("cursor_theme", "Bibata-Modern-Ice")
+        c_idx = cthemes.index(cur_ct) if cur_ct in cthemes else 0
+        crow = Adw.ComboRow(
+            title="Cursor Theme",
+            subtitle="Applies live across Hyprland and GTK apps",
+            model=Gtk.StringList.new(cthemes),
+            selected=c_idx,
+        )
+        csize_row = self._spin_row("Cursor Size", "Pointer size in pixels", "cursor_size", 16, 48, 2, 0, custom_cb=self._apply_cursor)
+
+        def on_ctheme(r, _p) -> None:
+            self.prefs["cursor_theme"] = cthemes[r.get_selected()]
+            self._apply_cursor()
+
+        crow.connect("notify::selected", on_ctheme)
+        cgrp.add(crow)
+        cgrp.add(csize_row)
+        page.add(cgrp)
+
+        tgrp = Adw.PreferencesGroup(title="Touchpad &amp; Pointer")
+        tgrp.add(self._switch_row("Natural Scroll", "Invert two-finger touchpad scroll direction", "natural_scroll"))
+        tgrp.add(self._switch_row("Tap to Click", "Single-finger tap registers as click", "tap_to_click"))
+        tgrp.add(self._switch_row("Tap and Drag", "Double-tap and hold to drag items", "tap_and_drag"))
+        tgrp.add(self._spin_row("Pointer Sensitivity", "Range -1.0 to 1.0 (0.0 = unmodified)", "sensitivity", -1.0, 1.0, 0.05, 2))
+        page.add(tgrp)
+        self.win.add(page)
+
+    def _apply_cursor(self) -> None:
+        save_prefs(self.prefs)
+        ct = self.prefs["cursor_theme"]
+        cs = str(int(self.prefs["cursor_size"]))
+        subprocess.run(["hyprctl", "setcursor", ct, cs], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", ct], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-size", cs], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        reload_hypr()
+
+    def _sync_osd_cache(self) -> None:
+        save_prefs(self.prefs)
+        always = "0" if self.prefs["osd_only_when_bar_hidden"] else "1"
+        (HOME / ".cache/hypr-osd-always").write_text(always + "\n")
+
+    # ---- PAGE 4: POWER & IDLE ----
+    def _build_power_page(self) -> None:
+        page = Adw.PreferencesPage(
+            name="power",
+            title="Power",
+            icon_name="battery-good-symbolic",
+        )
+        pgrp = Adw.PreferencesGroup(
+            title="Automatic Idle Timers (hypridle)",
+            description="Timeouts in seconds; sleep uses suspend-then-hibernate",
+        )
+        pgrp.add(self._spin_row("Dim Screen & Keyboard LED", "Seconds before dimming to 10%", "idle_dim_sec", 30, 1800, 30, 0, custom_cb=self._apply_idle))
+        pgrp.add(self._spin_row("Lock Screen", "Seconds before Hyprlock activates", "idle_lock_sec", 60, 3600, 30, 0, custom_cb=self._apply_idle))
+        pgrp.add(self._spin_row("Turn Display Off (DPMS)", "Seconds before powering monitor off", "idle_dpms_sec", 60, 3600, 30, 0, custom_cb=self._apply_idle))
+        pgrp.add(self._spin_row("Suspend-Then-Hibernate", "Seconds before sleeping & hibernating", "idle_sleep_sec", 300, 7200, 60, 0, custom_cb=self._apply_idle))
+        page.add(pgrp)
+        self.win.add(page)
+
+    def _apply_idle(self) -> None:
+        save_prefs(self.prefs)
+        write_hypridle_conf(self.prefs)
+
+    # ---- PAGE 5: SYSTEM TOOLS ----
+    def _build_tools_page(self) -> None:
+        page = Adw.PreferencesPage(
+            name="tools",
+            title="Tools",
+            icon_name="preferences-system-symbolic",
+        )
+        grp = Adw.PreferencesGroup(title="Hardware &amp; System Utilities")
+        tools = [
+            ("Displays & External Monitors", "Arrange monitors, resolution, and scale (nwg-displays)", ["nwg-displays"]),
+            ("Audio Mixer", "Output devices, microphones, and per-app volume (pavucontrol)", ["pavucontrol"]),
+            ("Network & Wi-Fi", "Saved Wi-Fi networks, VPNs, and Ethernet (nm-connection-editor)", ["nm-connection-editor"]),
+            ("Bluetooth Manager", "Pair headphones, mice, and keyboards (blueman-manager)", ["blueman-manager"]),
+            ("GTK Appearance Inspector", "Advanced GTK font, icon, and widget overrides (nwg-look)", ["nwg-look"]),
+            ("System Monitor (btop)", "Live CPU, memory, disk, and process dashboard", ["kitty", "--class", "floating-btop", "--title", "btop", "-e", "btop"]),
+            ("Shortcut Cheat Sheet", "Browse and search all active Hyprland shortcuts (Super + ?)", [str(HOME / ".local/bin/hypr-shortcuts")]),
+        ]
+        for title, sub, cmd in tools:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(sub), activatable=True)
+            row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            row.connect(
+                "activated",
+                lambda _r, c=cmd: subprocess.Popen(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+            )
+            grp.add(row)
+        page.add(grp)
+        self.win.add(page)
+
+    # ---- HELPERS ----
+    def _switch_row(self, title: str, subtitle: str, key: str, custom_cb=None) -> Adw.SwitchRow:
+        row = Adw.SwitchRow(
+            title=GLib.markup_escape_text(title),
+            subtitle=GLib.markup_escape_text(subtitle),
+            active=bool(self.prefs[key]),
+        )
+
+        def on_toggle(r, _p) -> None:
+            self.prefs[key] = r.get_active()
+            if custom_cb:
+                custom_cb()
+            else:
+                save_prefs(self.prefs)
+                reload_hypr()
+
+        row.connect("notify::active", on_toggle)
+        return row
+
+    def _spin_row(
+        self,
+        title: str,
+        subtitle: str,
+        key: str,
+        lower: float,
+        upper: float,
+        step: float,
+        digits: int,
+        kitty: bool = False,
+        custom_cb=None,
+    ) -> Adw.SpinRow:
+        adj = Gtk.Adjustment(
+            value=float(self.prefs[key]),
+            lower=lower,
+            upper=upper,
+            step_increment=step,
+            page_increment=step * 2,
+        )
+        row = Adw.SpinRow(
+            title=GLib.markup_escape_text(title),
+            subtitle=GLib.markup_escape_text(subtitle),
+            adjustment=adj,
+            digits=digits,
+        )
+
+        def on_val(r, _p) -> None:
+            val = r.get_value()
+            self.prefs[key] = int(round(val)) if digits == 0 else round(val, digits)
+            if custom_cb:
+                custom_cb()
+            elif kitty:
+                save_prefs(self.prefs)
+                write_kitty_conf(self.prefs)
+            else:
+                save_prefs(self.prefs)
+                reload_hypr()
+
+        row.connect("notify::value", on_val)
+        return row
+
+
+if __name__ == "__main__":
+    GLib.set_prgname("hypr.settings")
+    app = SettingsApp()
+    sys.exit(app.run(sys.argv))

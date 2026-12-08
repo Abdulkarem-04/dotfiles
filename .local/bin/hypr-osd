@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+ACTION="$1"
+HIDDEN=$(cat "$HOME/.cache/hypr-waybar-hidden" 2>/dev/null || echo "0")
+ALWAYS=$(cat "$HOME/.cache/hypr-osd-always" 2>/dev/null || echo "0")
+
+use_osd=0
+if [[ "$ALWAYS" == "1" || "$HIDDEN" == "1" ]]; then
+    if pgrep -x swayosd-server >/dev/null; then
+        use_osd=1
+    fi
+fi
+
+case "$ACTION" in
+    vol-up)
+        if (( use_osd )); then swayosd-client --output-volume +5 --max-volume 100
+        else wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+; fi
+        ;;
+    vol-down)
+        if (( use_osd )); then swayosd-client --output-volume -5 --max-volume 100
+        else wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-; fi
+        ;;
+    vol-mute)
+        if (( use_osd )); then swayosd-client --output-volume mute-toggle
+        else wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle; fi
+        ;;
+    mic-mute)
+        if (( use_osd )); then swayosd-client --input-volume mute-toggle
+        else wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle; fi
+        ;;
+    bright-up)
+        if (( use_osd )); then swayosd-client --brightness +5 --min-brightness 2
+        else brightnessctl -e4 -n2 set 5%+; fi
+        ;;
+    bright-down)
+        if (( use_osd )); then swayosd-client --brightness -5 --min-brightness 2
+        else brightnessctl -e4 -n2 set 5%-; fi
+        ;;
+    caps-lock)
+        if (( use_osd )); then sleep 0.05 && swayosd-client --caps-lock; fi
+        ;;
+esac

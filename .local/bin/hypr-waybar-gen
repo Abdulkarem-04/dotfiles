@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Generate Waybar config.jsonc and style.css from ~/.config/hypr/preferences.lua."""
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+HOME = pathlib.Path.home()
+PREFS_LUA = HOME / ".config/hypr/preferences.lua"
+WAYBAR_DIR = HOME / ".config/waybar"
+BAR_HIDDEN_CACHE = HOME / ".cache/hypr-waybar-hidden"
+
+DEFAULTS = {
+    "bar_position": "top",
+    "bar_layout": "island",
+    "bar_spacing": 8,
+    "bar_show_hub": True,
+    "bar_show_workspaces": True,
+    "bar_show_minimized": True,
+    "bar_show_media": True,
+    "bar_show_tray": True,
+    "bar_show_wifi": True,
+    "bar_show_bluetooth": True,
+    "bar_show_sound": True,
+    "bar_show_battery": True,
+    "bar_wifi_ssid": False,
+    "bar_sound_pct": False,
+    "bar_battery_pct": True,
+    "bar_clock_format": "24h_date",
+    "bar_notif_mode": "always",
+}
+
+CLOCK_FORMATS = {
+    "24h_date": "{:%a %d %b   %H:%M}",
+    "12h_date": "{:%a %d %b   %I:%M %p}",
+    "24h_only": "{:%H:%M}",
+    "12h_only": "{:%I:%M %p}",
+    "24h_sec": "{:%a %d %b   %H:%M:%S}",
+}
+
+
+def load_bar_prefs() -> dict:
+    prefs = dict(DEFAULTS)
+    if not PREFS_LUA.is_file():
+        return prefs
+    text = PREFS_LUA.read_text(errors="ignore")
+    for k, default in DEFAULTS.items():
+        m = re.search(rf"\b{k}\s*=\s*([^\n,]+)", text)
+        if not m:
+            continue
+        raw = m.group(1).strip()
+        if isinstance(default, bool):
+            prefs[k] = raw == "true"
+        elif isinstance(default, int):
+            try:
+                prefs[k] = int(float(raw))
+            except ValueError:
+                pass
+        elif isinstance(default, str):
+            prefs[k] = raw.strip('"')
+    return prefs
+
+
+def build_config(p: dict) -> dict:
+    pos = p["bar_position"] if p["bar_position"] in ("top", "bottom") else "top"
+    layout = p["bar_layout"] if p["bar_layout"] in ("island", "zones") else "island"
+    clock_fmt = CLOCK_FORMATS.get(p["bar_clock_format"], CLOCK_FORMATS["24h_date"])
+    notif_mode = p["bar_notif_mode"] if p["bar_notif_mode"] in ("always", "badge", "hidden") else "always"
+
+    cfg: dict = {
+        "layer": "top",
+        "position": pos,
+        "height": 30,
+        "margin-top": 6 if pos == "top" else 0,
+        "margin-bottom": 6 if pos == "bottom" else 0,
+        "margin-left": 10,
+        "margin-right": 10,
+        "spacing": 0,
+        "fixed-center": True,
+    }
+
+    if layout == "island":
+        mods = []
+        if p["bar_show_hub"]:
+            mods.append("custom/arch-hub")
+        if p["bar_show_workspaces"]:
+            mods.append("hyprland/workspaces")
+        if p["bar_show_minimized"]:
+            mods.append("custom/minimized")
+        if p["bar_show_media"]:
+            mods.append("mpris")
+        mods.append("custom/load")
+        if p["bar_show_tray"]:
+            mods.append("tray")
+        if p["bar_show_wifi"]:
+            mods.append("network")
+        if p["bar_show_bluetooth"]:
+            mods.append("bluetooth")
+        if p["bar_show_sound"]:
+            mods.append("pulseaudio")
+        if p["bar_show_battery"]:
+            mods.append("battery")
+        mods.append("clock")
+        if notif_mode != "hidden":
+            mods.append("custom/notif")
+
+        cfg["modules-left"] = []
+        cfg["modules-center"] = ["group/island"]
+        cfg["modules-right"] = []
+        cfg["group/island"] = {"orientation": "horizontal", "modules": mods}
+    else:
+        left_mods = []
+        if p["bar_show_hub"]:
+            left_mods.append("custom/arch-hub")
+        if p["bar_show_workspaces"]:
+            left_mods.append("hyprland/workspaces")
+        if p["bar_show_minimized"]:
+            left_mods.append("custom/minimized")
+
+        center_mods = []
+        if p["bar_show_media"]:
+            center_mods.append("mpris")
+        center_mods.append("clock")
+        if notif_mode != "hidden":
+            center_mods.append("custom/notif")
+
+        right_mods = ["custom/load"]
+        if p["bar_show_tray"]:
+            right_mods.append("tray")
+        if p["bar_show_wifi"]:
+            right_mods.append("network")
+        if p["bar_show_bluetooth"]:
+            right_mods.append("bluetooth")
+        if p["bar_show_sound"]:
+            right_mods.append("pulseaudio")
+        if p["bar_show_battery"]:
+            right_mods.append("battery")
+
+        cfg["modules-left"] = ["group/left-pill"] if left_mods else []
+        cfg["modules-center"] = ["group/center-pill"] if center_mods else []
+        cfg["modules-right"] = ["group/right-pill"] if right_mods else []
+        if left_mods:
+            cfg["group/left-pill"] = {"orientation": "horizontal", "modules": left_mods}
+        if center_mods:
+            cfg["group/center-pill"] = {"orientation": "horizontal", "modules": center_mods}
+        if right_mods:
+            cfg["group/right-pill"] = {"orientation": "horizontal", "modules": right_mods}
+
+    hub_bin = str(HOME / ".local/bin/arch-hub")
+    cfg.update({
+        "custom/arch-hub": {
+            "exec": str(HOME / ".local/bin/hypr-waybar-hub"),
+            "return-type": "json",
+            "on-click": f"{hub_bin} toggle",
+            "on-click-right": f"{hub_bin} power",
+        },
+        "hyprland/workspaces": {
+            "disable-scroll": False,
+            "all-outputs": True,
+            "format": "{name}",
+        },
+        "custom/minimized": {
+            "exec": str(HOME / ".local/bin/hypr-waybar-minimized"),
+            "return-type": "json",
+            "on-click": "hyprctl dispatch 'hl.dsp.workspace.toggle_special(\"minimized\")'",
+        },
+        "mpris": {
+            "format": "{status_icon}  {dynamic}",
+            "format-paused": "{status_icon}  {dynamic}",
+            "dynamic-order": ["title", "artist"],
+            "dynamic-len": 24,
+            "status-icons": {"playing": "", "paused": ""},
+            "on-click": "playerctl play-pause",
+            "on-click-right": "playerctl next",
+        },
+        "custom/load": {
+            "exec": str(HOME / ".local/bin/hypr-waybar-load"),
+            "return-type": "json",
+            "interval": 5,
+            "on-click": "kitty --class floating-btop --title btop -e btop",
+        },
+        "tray": {
+            "icon-size": 14,
+            "spacing": 8,
+            "show-passive-items": False,
+        },
+        "network": {
+            "format-wifi": "  {essid}" if p["bar_wifi_ssid"] else "",
+            "format-ethernet": "󰈀",
+            "format-linked": "󰈀",
+            "format-disconnected": "󰤭",
+            "format-disabled": "󰤭",
+            "tooltip-format-wifi": "{essid} ({signalStrength}%)\nIP: {ipaddr}",
+            "tooltip-format-ethernet": "{ifname}: {ipaddr}/{cidr}",
+            "tooltip-format-disconnected": "Wi-Fi disconnected - click to connect",
+            "tooltip-format-disabled": "Wi-Fi off - click to turn on",
+            "on-click": f"{hub_bin} wifi",
+            "on-click-right": "sh -c '[[ $(nmcli radio wifi) == \"enabled\" ]] && nmcli radio wifi off || nmcli radio wifi on'",
+        },
+        "bluetooth": {
+            "format-off": "󰂲",
+            "format-disabled": "󰂲",
+            "format-on": "",
+            "format-connected": "󰂱",
+            "tooltip-format-off": "Bluetooth off - click to manage",
+            "tooltip-format-disabled": "Bluetooth disabled - click to manage",
+            "tooltip-format-on": "Bluetooth on - click to connect",
+            "tooltip-format-connected": "{device_enumerate}",
+            "tooltip-format-enumerate-connected": "{device_alias}",
+            "on-click": f"{hub_bin} bluetooth",
+            "on-click-right": "sh -c 'bluetoothctl show 2>/dev/null | grep -q \"Powered: yes\" && bluetoothctl power off || (rfkill unblock bluetooth; bluetoothctl power on)'",
+        },
+        "pulseaudio": {
+            "format": "{icon}  {volume}%" if p["bar_sound_pct"] else "{icon}",
+            "format-bluetooth": "  {volume}%" if p["bar_sound_pct"] else "",
+            "format-muted": "󰝟  Muted" if p["bar_sound_pct"] else "󰝟",
+            "format-icons": {"headphone": "", "default": ["", "", ""]},
+            "scroll-step": 5,
+            "tooltip-format": "{desc} ({volume}%)",
+            "on-click": f"{hub_bin} sound",
+            "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+        },
+        "battery": {
+            "states": {"warning": 25, "critical": 12},
+            "format": "{icon}  {capacity}%" if p["bar_battery_pct"] else "{icon}",
+            "format-full": "{icon}  {capacity}%" if p["bar_battery_pct"] else "{icon}",
+            "format-charging": "󰂄  {capacity}%" if p["bar_battery_pct"] else "󰂄",
+            "format-plugged": "  {capacity}%" if p["bar_battery_pct"] else "",
+            "format-icons": ["", "", "", "", ""],
+            "tooltip-format": "{capacity}% - {timeTo} (click for Power Modes)",
+            "on-click": f"{hub_bin} power",
+        },
+        "clock": {
+            "format": clock_fmt,
+            "tooltip-format": "{:%A, %d %B %Y}",
+            "on-click": "swaync-client -t -sw",
+            "on-click-right": "swaync-client -d -sw",
+        },
+        "custom/notif": {
+            "exec": str(HOME / ".local/bin/hypr-waybar-notif"),
+            "return-type": "json",
+            "on-click": "swaync-client -t -sw",
+            "on-click-right": "swaync-client -d -sw",
+        },
+    })
+    return cfg
+
+
+def build_css(p: dict) -> str:
+    sp = max(4, min(14, int(p.get("bar_spacing", 8))))
+    return f"""@import "../theme/colors.css";
+
+* {{
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 11.5px;
+    font-weight: 500;
+    border: none;
+    border-radius: 0;
+    min-height: 0;
+}}
+
+window#waybar {{
+    background: transparent;
+    color: @fg_primary;
+}}
+
+/* Pill containers (single island or three-zone pills) */
+#island,
+#left-pill,
+#center-pill,
+#right-pill {{
+    background-color: @bg_base;
+    border: 1px solid @border_subtle;
+    border-radius: 999px;
+    padding: 2px 6px;
+}}
+
+/* Arch Hub trigger */
+#custom-arch-hub {{
+    padding: 1px 10px 1px 9px;
+    margin: 2px 3px 2px 1px;
+    border-radius: 999px;
+    color: @fg_primary;
+    font-size: 13px;
+    background: transparent;
+    transition: all 0.18s ease;
+}}
+
+#custom-arch-hub:hover {{
+    background-color: @accent_soft;
+}}
+
+#custom-arch-hub.open {{
+    background-color: @accent;
+    color: @on_accent;
+}}
+
+/* Workspaces */
+#workspaces {{
+    padding: 0 2px;
+}}
+
+#workspaces button {{
+    padding: 1px 8px;
+    margin: 2px 1px;
+    border-radius: 999px;
+    color: @fg_muted;
+    background: transparent;
+    transition: all 0.18s ease;
+}}
+
+#workspaces button:hover {{
+    color: @fg_primary;
+    background-color: @accent_soft;
+}}
+
+#workspaces button.active {{
+    color: @on_accent;
+    background-color: @accent;
+    font-weight: 700;
+}}
+
+#workspaces button.urgent {{
+    color: @on_urgent;
+    background-color: @urgent;
+}}
+
+/* Zero width when empty or normal */
+#custom-minimized.empty,
+#custom-load.normal,
+#custom-notif.empty {{
+    padding: 0;
+    margin: 0;
+}}
+
+#custom-minimized.active,
+#mpris,
+#custom-load.warning {{
+    padding: 0 7px;
+    color: @fg_secondary;
+}}
+
+#tray {{
+    padding: 0 2px;
+    color: @fg_secondary;
+}}
+
+#custom-minimized.active {{
+    color: @accent;
+    font-weight: 600;
+}}
+
+#mpris {{
+    color: @fg_primary;
+}}
+
+/* Always-present functional status controls */
+#network,
+#bluetooth,
+#pulseaudio,
+#battery {{
+    padding: 0 {sp}px;
+    margin: 2px 1px;
+    border-radius: 999px;
+    color: @fg_secondary;
+    background: transparent;
+    transition: all 0.16s ease;
+}}
+
+#network:hover,
+#bluetooth:hover,
+#pulseaudio:hover,
+#battery:hover {{
+    background-color: @accent_soft;
+    color: @fg_primary;
+}}
+
+#network.disconnected,
+#network.disabled,
+#bluetooth.off,
+#bluetooth.disabled,
+#pulseaudio.muted,
+#custom-notif.dnd {{
+    color: @fg_muted;
+}}
+
+#custom-load.warning,
+#battery.critical:not(.charging) {{
+    color: @urgent;
+    font-weight: 600;
+}}
+
+#battery.charging,
+#battery.plugged {{
+    color: @accent;
+}}
+
+/* Clock & Notification Bell */
+#clock {{
+    padding: 0 8px;
+    margin: 2px 1px;
+    border-radius: 999px;
+    color: @fg_primary;
+    font-weight: 600;
+    transition: all 0.16s ease;
+}}
+
+#clock:hover {{
+    background-color: @accent_soft;
+}}
+
+#custom-notif {{
+    padding: 1px 9px 1px 8px;
+    margin: 2px 1px;
+    border-radius: 999px;
+    color: @fg_secondary;
+    background: transparent;
+    transition: all 0.16s ease;
+}}
+
+#custom-notif:hover {{
+    background-color: @accent_soft;
+    color: @fg_primary;
+}}
+
+#custom-notif.unread {{
+    color: @accent;
+}}
+
+#custom-notif.open {{
+    background-color: @accent;
+    color: @on_accent;
+}}
+
+tooltip {{
+    background-color: @bg_surface;
+    border: 1px solid @border_subtle;
+    border-radius: 10px;
+    color: @fg_primary;
+}}
+
+tooltip label {{
+    color: @fg_primary;
+    padding: 5px 8px;
+}}
+"""
+
+
+def main() -> None:
+    prefs = load_bar_prefs()
+    WAYBAR_DIR.mkdir(parents=True, exist_ok=True)
+    (WAYBAR_DIR / "config.jsonc").write_text(json.dumps(build_config(prefs), indent=4) + "\n")
+    (WAYBAR_DIR / "style.css").write_text(build_css(prefs))
+
+    if "--reload" in sys.argv[1:]:
+        subprocess.run(["pkill", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        hidden = BAR_HIDDEN_CACHE.is_file() and BAR_HIDDEN_CACHE.read_text().strip() == "1"
+        if not hidden and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            subprocess.run(
+                ["hyprctl", "dispatch", 'hl.dsp.exec_cmd("waybar")'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+
+if __name__ == "__main__":
+    main()

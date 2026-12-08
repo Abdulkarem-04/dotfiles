@@ -30,9 +30,34 @@ alias update="yay"
 source /usr/share/fzf/key-bindings.zsh
 source /usr/share/fzf/completion.zsh
 
+# Default external editor (used by CLI tools such as agy Alt+E)
+export EDITOR="nvim"
+export VISUAL="nvim"
+
 # Neovim alias
 alias nano="nvim"
 alias vim="nvim"
 
 alias dotfiles='/usr/bin/git --git-dir=$HOME/.dotfiles/ --work-tree=$HOME'
 alias lg-dot='lazygit --git-dir=$HOME/.dotfiles/ --work-tree=$HOME'
+
+# Fastfetch using active Hyprland theme accent or KDE Plasma accent color
+fastfetch() {
+    local rgb=""
+    if [[ "$XDG_CURRENT_DESKTOP" == "Hyprland" && -f ~/.config/theme/accent.rgb ]]; then
+        rgb=$(head -n1 ~/.config/theme/accent.rgb 2>/dev/null)
+    fi
+    if [[ -z "$rgb" ]]; then
+        rgb=$(sed -n 's/^AccentColor=//p' ~/.config/kdeglobals 2>/dev/null | head -n1 | tr ',' ';')
+    fi
+    if [[ -n "$rgb" ]]; then
+        command fastfetch \
+            --logo-color-1 "38;2;$rgb" \
+            --logo-color-2 "38;2;$rgb" \
+            --color-keys "38;2;$rgb" \
+            --color-title "38;2;$rgb" \
+            "$@"
+    else
+        command fastfetch "$@"
+    fi
+}

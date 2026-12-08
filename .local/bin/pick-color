@@ -1,7 +1,10 @@
-#!/bin/bash
-
-# Trigger the KWin picker, convert the raw uint32 color to HEX, and copy to clipboard
-dbus-send --print-reply --dest=org.kde.KWin /ColorPicker org.kde.kwin.ColorPicker.pick | awk '/uint32/ {printf "#%06x\n", $2 % 16777216}' | wl-copy
-
-# Send a desktop notification so you know it worked!
-notify-send "Color Picked" "Hex code copied to clipboard!" --icon=color-picker
+#!/usr/bin/env bash
+if [[ "$XDG_CURRENT_DESKTOP" == "Hyprland" ]]; then
+    hex=$(hyprpicker -a -q)
+    if [[ -n "$hex" ]]; then
+        notify-send "Color Picked" "$hex copied to clipboard"
+    fi
+else
+    dbus-send --print-reply --dest=org.kde.KWin /ColorPicker org.kde.kwin.ColorPicker.pick | awk '/uint32/ {printf "#%06x\n", $2 % 16777216}' | wl-copy
+    notify-send "Color Picked" "Hex code copied to clipboard" --icon=color-picker
+fi

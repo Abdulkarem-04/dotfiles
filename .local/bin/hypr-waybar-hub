@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+
+def is_hub_open() -> bool:
+    try:
+        out = subprocess.check_output(["hyprctl", "layers"], text=True)
+        return "arch-hub" in out
+    except Exception:
+        return False
+
+
+def emit(hub_open: bool) -> None:
+    out = {
+        "text": "",
+        "tooltip": "Arch Hub (Super + A)",
+        "class": "open" if hub_open else "closed",
+    }
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    hub_open = is_hub_open()
+    emit(hub_open)
+
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sock_path = f"{xdg}/hypr/{sig}/.socket2.sock"
+
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hsock:
+                hsock.connect(sock_path)
+                hbuf = ""
+                while True:
+                    data = hsock.recv(4096).decode("utf-8", errors="ignore")
+                    if not data:
+                        break
+                    hbuf += data
+                    while "\n" in hbuf:
+                        line, hbuf = hbuf.split("\n", 1)
+                        if "arch-hub" in line:
+                            if line.startswith("openlayer>>"):
+                                hub_open = True
+                                emit(hub_open)
+                            elif line.startswith("closelayer>>"):
+                                hub_open = False
+                                emit(hub_open)
+        except Exception:
+            time.sleep(1.5)
+            hub_open = is_hub_open()
+            emit(hub_open)
+
+
+if __name__ == "__main__":
+    main()

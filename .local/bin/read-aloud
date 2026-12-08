@@ -1,21 +1,83 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -uo pipefail
 
-# Check if the audio player is currently running the speech
-if pgrep -f "mpv --no-video -" >/dev/null; then
-  pkill -f "edge-tts"
-  pkill -f "mpv --no-video -"
-  notify-send "Read Aloud" "Stopped." --icon=audio-volume-muted
-  exit 0
+PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/read-aloud.pid"
+PIPER_BIN="${HOME}/.local/bin/piper"
+VOICE_DIR="${HOME}/.local/share/piper-voices"
+VOICE="en_GB-jenny_dioco-medium"
+MODEL="${VOICE_DIR}/${VOICE}.onnx"
+CONFIG="${MODEL}.json"
+
+# Toggle off if already running
+if [[ -f "$PID_FILE" ]]; then
+  old_pid=$(cat "$PID_FILE" 2>/dev/null || true)
+  if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+    pkill -TERM -P "$old_pid" 2>/dev/null || true
+    kill -TERM "$old_pid" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    notify-send "Read Aloud" "Stopped." --icon=audio-volume-muted
+    exit 0
+  fi
+  rm -f "$PID_FILE"
 fi
 
-# Grab the highlighted text (Wayland Primary Clipboard)
-TEXT=$(wl-paste -p)
-
-if [ -z "$TEXT" ]; then
-  notify-send "Read Aloud Error" "No text highlighted!" --icon=dialog-error
+if [[ ! -x "$PIPER_BIN" ]]; then
+  notify-send "Read Aloud Error" "Piper binary not found at $PIPER_BIN" --icon=dialog-error
   exit 1
 fi
 
+if [[ ! -f "$MODEL" ]]; then
+  notify-send "Read Aloud Error" "Voice model not found: $VOICE" --icon=dialog-error
+  exit 1
+fi
+
+# Grab highlighted text (primary selection), fall back to regular clipboard if empty
+TEXT=$(wl-paste -p -n 2>/dev/null || true)
+if [[ -z "${TEXT//[[:space:]]/}" ]]; then
+  TEXT=$(wl-paste -n 2>/dev/null || true)
+fi
+
+if [[ -z "${TEXT//[[:space:]]/}" ]]; then
+  notify-send "Read Aloud Error" "No text highlighted or copied!" --icon=dialog-error
+  exit 1
+fi
+
+SAMPLE_RATE=22050
+if [[ -f "$CONFIG" ]]; then
+  parsed_rate=$(grep -oE '"sample_rate"[[:space:]]*:[[:space:]]*[0-9]+' "$CONFIG" | grep -oE '[0-9]+' | head -n1 || true)
+  if [[ -n "$parsed_rate" ]]; then
+    SAMPLE_RATE="$parsed_rate"
+  fi
+fi
+
+ERR_LOG=$(mktemp)
+cleanup() {
+  rm -f "$ERR_LOG"
+  if [[ -f "$PID_FILE" && "$(cat "$PID_FILE" 2>/dev/null || true)" == "$$" ]]; then
+    rm -f "$PID_FILE"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+
+printf '%s\n' "$$" > "$PID_FILE"
 notify-send "Read Aloud" "Reading..." --icon=audio-volume-high
 
-/home/dezba/.local/bin/edge-tts --voice "en-IE-EmilyNeural" --text "$TEXT" | /usr/bin/mpv --no-video -
+printf '%s\n' "$TEXT" \
+  | "$PIPER_BIN" --model "$MODEL" --output-raw 2>"$ERR_LOG" \
+  | pw-play --raw --rate "$SAMPLE_RATE" --channels 1 --format s16 -
+
+pipe_status=("${PIPESTATUS[@]}")
+piper_rc="${pipe_status[1]:-0}"
+player_rc="${pipe_status[2]:-0}"
+
+if [[ "$piper_rc" -ne 0 && "$piper_rc" -ne 141 && "$piper_rc" -ne 143 ]]; then
+  err_msg=$(tail -n1 "$ERR_LOG" 2>/dev/null || true)
+  notify-send "Read Aloud Error" "${err_msg:-Piper synthesis failed (exit $piper_rc)}" --icon=dialog-error
+  exit 1
+fi
+
+if [[ "$player_rc" -ne 0 && "$player_rc" -ne 141 && "$player_rc" -ne 143 ]]; then
+  notify-send "Read Aloud Error" "Audio playback failed (exit $player_rc)" --icon=dialog-error
+  exit 1
+fi

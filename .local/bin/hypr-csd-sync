@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Remove client-side minimize/maximize/close titlebar buttons across apps in Hyprland."""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+HOME = pathlib.Path.home()
+
+
+def in_hyprland() -> bool:
+    if "--force" in sys.argv[1:]:
+        return True
+    return bool(
+        os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        or os.environ.get("XDG_CURRENT_DESKTOP") == "Hyprland"
+    )
+
+
+def update_ini_key(path: pathlib.Path, section: str, key: str, value: str) -> None:
+    if not path.is_file():
+        return
+    lines = path.read_text(errors="ignore").splitlines()
+    out: list[str] = []
+    in_sec = False
+    found_sec = False
+    wrote_key = False
+    target_hdr = f"[{section}]"
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_sec and not wrote_key:
+                out.append(f"{key}={value}")
+                wrote_key = True
+            in_sec = stripped == target_hdr
+            if in_sec:
+                found_sec = True
+            out.append(line)
+        elif in_sec and stripped.startswith(f"{key}="):
+            out.append(f"{key}={value}")
+            wrote_key = True
+        else:
+            out.append(line)
+
+    if found_sec and in_sec and not wrote_key:
+        out.append(f"{key}={value}")
+    elif not found_sec:
+        if out and out[-1] != "":
+            out.append("")
+        out.extend([target_hdr, f"{key}={value}"])
+
+    new_text = "\n".join(out) + "\n"
+    if new_text != path.read_text(errors="ignore"):
+        path.write_text(new_text)
+
+
+def update_json_file(path: pathlib.Path, mutator) -> None:
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text())
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    if not mutator(data):
+        return
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=4) + "\n")
+    tmp.replace(path)
+
+
+def sync_gtk_and_gsettings() -> None:
+    subprocess.run(
+        ["gsettings", "set", "org.gnome.desktop.wm.preferences", "button-layout", ":"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for gtk_dir in ("gtk-3.0", "gtk-4.0"):
+        ini = HOME / ".config" / gtk_dir / "settings.ini"
+        update_ini_key(ini, "Settings", "gtk-decoration-layout", ":")
+
+
+def sync_onlyoffice() -> None:
+    conf = HOME / ".config/onlyoffice/DesktopEditors.conf"
+    update_ini_key(conf, "General", "titlebar", "system")
+
+
+def sync_obsidian() -> None:
+    obs = HOME / ".config/obsidian/obsidian.json"
+
+    def set_native(d: dict) -> bool:
+        if d.get("frame") == "native":
+            return False
+        d["frame"] = "native"
+        return True
+
+    update_json_file(obs, set_native)
+
+
+def sync_vscode_variants() -> None:
+    for cfg in (
+        HOME / ".config/Code/User/settings.json",
+        HOME / ".config/Antigravity/User/settings.json",
+    ):
+        if not cfg.parent.is_dir():
+            continue
+        if not cfg.exists():
+            cfg.write_text(json.dumps({"window.titleBarStyle": "native"}, indent=4) + "\n")
+            continue
+
+        def set_native_bar(d: dict) -> bool:
+            if d.get("window.titleBarStyle") == "native":
+                return False
+            d["window.titleBarStyle"] = "native"
+            return True
+
+        update_json_file(cfg, set_native_bar)
+
+
+def sync_jetbrains() -> None:
+    jb_root = HOME / ".config/JetBrains"
+    if not jb_root.is_dir():
+        return
+    for opt_dir in jb_root.glob("*/options"):
+        if not opt_dir.is_dir():
+            continue
+        ui_xml = opt_dir / "ui.lnf.xml"
+        if ui_xml.is_file():
+            try:
+                tree = ET.parse(ui_xml)
+                root = tree.getroot()
+            except Exception:
+                continue
+        else:
+            root = ET.Element("application")
+            tree = ET.ElementTree(root)
+
+        comp = None
+        for child in root.findall("component"):
+            if child.get("name") == "UISettings":
+                comp = child
+                break
+        if comp is None:
+            comp = ET.SubElement(root, "component", {"name": "UISettings"})
+
+        changed = False
+        opt_el = None
+        for opt in comp.findall("option"):
+            if opt.get("name") == "MERGE_MAIN_MENU_WITH_WINDOW_TITLE":
+                opt_el = opt
+                break
+        if opt_el is None:
+            ET.SubElement(comp, "option", {"name": "MERGE_MAIN_MENU_WITH_WINDOW_TITLE", "value": "false"})
+            changed = True
+        elif opt_el.get("value") != "false":
+            opt_el.set("value", "false")
+            changed = True
+
+        if changed:
+            ET.indent(tree, space="  ")
+            tree.write(ui_xml, encoding="utf-8", xml_declaration=False)
+
+
+def sync_chromium_browsers() -> None:
+    for prefs_path in (
+        HOME / ".config/microsoft-edge/Default/Preferences",
+        HOME / ".config/google-chrome/Default/Preferences",
+        HOME / ".config/BraveSoftware/Brave-Browser/Default/Preferences",
+    ):
+        def disable_csd(d: dict) -> bool:
+            browser = d.setdefault("browser", {})
+            if not isinstance(browser, dict):
+                return False
+            if browser.get("custom_chrome_frame") is False:
+                return False
+            browser["custom_chrome_frame"] = False
+            return True
+
+        if prefs_path.is_file():
+            try:
+                data = json.loads(prefs_path.read_text())
+                if isinstance(data, dict) and disable_csd(data):
+                    tmp = prefs_path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(data, separators=(",", ":")))
+                    tmp.replace(prefs_path)
+            except Exception:
+                pass
+
+
+def main() -> None:
+    if not in_hyprland():
+        return
+    sync_gtk_and_gsettings()
+    sync_onlyoffice()
+    sync_obsidian()
+    sync_vscode_variants()
+    sync_jetbrains()
+    sync_chromium_browsers()
+
+
+if __name__ == "__main__":
+    main()

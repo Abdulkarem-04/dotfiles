@@ -1,0 +1,186 @@
+@import "../theme/colors.css";
+
+* {
+  font-family: "JetBrainsMono Nerd Font", "Noto Sans", sans-serif;
+  font-size: 12.5px;
+  box-shadow: none;
+  text-shadow: none;
+}
+
+notificationwindow,
+blankwindow,
+.blank-window,
+.floating-notifications {
+  background: transparent;
+}
+
+/* Main centered Notification Center card */
+.control-center {
+  background-color: @bg_base;
+  color: @fg_primary;
+  border: 1px solid @border_subtle;
+  border-radius: 14px;
+  padding: 14px;
+}
+
+.widget {
+  margin: 0 0 10px 0;
+  padding: 0;
+}
+
+/* Section Header */
+.widget-title {
+  padding: 2px 4px;
+  margin-bottom: 6px;
+}
+
+.widget-title > label {
+  color: @fg_primary;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+
+.widget-title > button {
+  background-color: transparent;
+  color: @fg_secondary;
+  border: 1px solid @border_subtle;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 11px;
+}
+
+.widget-title > button:hover {
+  background-color: @bg_hover;
+  color: @fg_primary;
+}
+
+/* Subtle Do Not Disturb Row */
+.widget-dnd {
+  background-color: @bg_surface;
+  border: 1px solid @border_subtle;
+  border-radius: 12px;
+  padding: 8px 14px;
+}
+
+.widget-dnd > label {
+  color: @fg_secondary;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.widget-dnd switch {
+  border-radius: 999px;
+  background-color: @bg_elevated;
+  border: 1px solid @border_subtle;
+  min-width: 38px;
+  min-height: 20px;
+}
+
+.widget-dnd switch:checked {
+  background-color: @accent;
+  border-color: @accent;
+}
+
+.widget-dnd switch slider {
+  border-radius: 999px;
+  background-color: @fg_primary;
+  min-width: 14px;
+  min-height: 14px;
+  margin: 2px;
+}
+
+.widget-dnd switch:checked slider {
+  background-color: @on_accent;
+}
+
+/* Notification Cards (Floating Banners & Control Center List) */
+.control-center-list {
+  background: transparent;
+}
+
+.control-center-list-placeholder {
+  color: @fg_muted;
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.notification-row {
+  margin: 0 0 6px 0;
+  outline: none;
+}
+
+.notification-row .notification-background {
+  padding: 2px 0;
+}
+
+.notification-row .notification-background .notification {
+  background-color: @bg_surface;
+  color: @fg_primary;
+  border: 1px solid @border_subtle;
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.floating-notifications .notification-row .notification-background .notification {
+  background-color: @bg_base;
+  margin-top: 8px;
+}
+
+.notification-row .notification-background .notification.critical {
+  border-color: @urgent;
+}
+
+.notification-default-action {
+  background: transparent;
+  border-radius: 10px;
+  padding: 0;
+}
+
+.notification-default-action:hover {
+  background: transparent;
+}
+
+.notification-content .summary {
+  color: @fg_primary;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.notification-content .time {
+  color: @fg_muted;
+  font-size: 11px;
+  margin-right: 22px;
+}
+
+.notification-content .body {
+  color: @fg_secondary;
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+.close-button {
+  background-color: transparent;
+  color: @fg_muted;
+  border-radius: 999px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  margin-top: 6px;
+  margin-right: 6px;
+}
+
+.close-button:hover {
+  background-color: @bg_hover;
+  color: @fg_primary;
+}
+
+.notification-group {
+  background: transparent;
+}
+
+.notification-group-headers {
+  color: @fg_muted;
+  font-size: 11px;
+  margin: 4px 6px;
+}

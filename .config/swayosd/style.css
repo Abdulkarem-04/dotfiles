@@ -1,0 +1,41 @@
+@import "../theme/colors.css";
+
+window#osd {
+  border-radius: 999px;
+  border: 1px solid @border_subtle;
+  background-color: @bg_base;
+}
+
+window#osd #container {
+  margin: 10px 18px;
+}
+
+window#osd image,
+window#osd label {
+  color: @fg_primary;
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window#osd progressbar,
+window#osd segmentedprogress {
+  min-height: 5px;
+  min-width: 130px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+window#osd trough,
+window#osd segment {
+  min-height: 5px;
+  border-radius: 999px;
+  background-color: @bg_elevated;
+}
+
+window#osd progress,
+window#osd segment.active {
+  min-height: 5px;
+  border-radius: 999px;
+  background-color: @accent;
+}

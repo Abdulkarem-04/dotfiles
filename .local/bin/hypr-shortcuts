@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+import json
+import os
+import pathlib
+
+os.environ.setdefault("GSK_RENDERER", "gl")
+import subprocess
+import sys
+import urllib.parse
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HOME = pathlib.Path.home()
+THEME_STATE = HOME / ".config/theme/state.json"
+COLORS_CSS = HOME / ".config/theme/colors.css"
+CHEAT_SHEET = HOME / "Documents/Obsidian/Arch-cheat-sheet.md"
+
+KEY_LABELS = {
+    "slash": "/",
+    "Return": "Enter",
+    "Escape": "Esc",
+    "space": "Space",
+    "left": "Left",
+    "right": "Right",
+    "up": "Up",
+    "down": "Down",
+    "Print": "PrtSc",
+    "mouse:272": "Left Drag",
+    "mouse:273": "Right Drag",
+    "mouse_down": "Scroll Down",
+    "mouse_up": "Scroll Up",
+    "XF86AudioRaiseVolume": "Vol +",
+    "XF86AudioLowerVolume": "Vol -",
+    "XF86AudioMute": "Mute",
+    "XF86AudioMicMute": "Mic Mute",
+    "XF86MonBrightnessUp": "Bright +",
+    "XF86MonBrightnessDown": "Bright -",
+    "XF86AudioNext": "Next Track",
+    "XF86AudioPrev": "Prev Track",
+    "XF86AudioPlay": "Play/Pause",
+    "XF86AudioPause": "Play/Pause",
+}
+
+CATEGORY_ORDER = [
+    "Panels",
+    "Apps",
+    "Windows",
+    "Navigation",
+    "Workspaces",
+    "Tools",
+    "Hardware",
+    "Session",
+]
+
+
+def format_combo(modmask: int, key: str) -> str:
+    mods = []
+    if modmask & 64:
+        mods.append("Super")
+    if modmask & 4:
+        mods.append("Ctrl")
+    if modmask & 8:
+        mods.append("Alt")
+    if modmask & 1:
+        mods.append("Shift")
+    k = KEY_LABELS.get(key, key.upper() if len(key) == 1 else key)
+    return " + ".join([*mods, k])
+
+
+def load_binds() -> dict[str, list[tuple[str, str]]]:
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    seen_ws_switch = False
+    seen_ws_move = False
+    seen_media_play = False
+
+    try:
+        raw = subprocess.check_output(["hyprctl", "binds", "-j"], text=True)
+        binds = json.loads(raw)
+    except Exception:
+        binds = []
+
+    for b in binds:
+        desc = (b.get("description") or "").strip()
+        if not desc:
+            continue
+        if "|" in desc:
+            cat, action = [p.strip() for p in desc.split("|", 1)]
+        else:
+            cat, action = "Other", desc
+
+        if action.startswith("Switch to workspace "):
+            if seen_ws_switch:
+                continue
+            seen_ws_switch = True
+            combo = "Super + 1..0"
+            action = "Switch to workspace 1-10"
+        elif action.startswith("Move window to workspace "):
+            if seen_ws_move:
+                continue
+            seen_ws_move = True
+            combo = "Super + Shift + 1..0"
+            action = "Move window to workspace 1-10"
+        elif action == "Play or pause media":
+            if seen_media_play:
+                continue
+            seen_media_play = True
+            combo = format_combo(int(b.get("modmask", 0)), str(b.get("key", "")))
+        else:
+            combo = format_combo(int(b.get("modmask", 0)), str(b.get("key", "")))
+
+        grouped.setdefault(cat, []).append((action, combo))
+
+    ordered: dict[str, list[tuple[str, str]]] = {}
+    for c in CATEGORY_ORDER:
+        if c in grouped:
+            ordered[c] = grouped.pop(c)
+    for c in sorted(grouped.keys()):
+        ordered[c] = grouped[c]
+    return ordered
+
+
+def apply_theme() -> None:
+    mode = "dark"
+    if THEME_STATE.exists():
+        try:
+            mode = json.loads(THEME_STATE.read_text()).get("mode", "dark")
+        except Exception:
+            pass
+    sm = Adw.StyleManager.get_default()
+    sm.set_color_scheme(
+        Adw.ColorScheme.FORCE_DARK if mode == "dark" else Adw.ColorScheme.FORCE_LIGHT
+    )
+
+    css = ""
+    if COLORS_CSS.exists():
+        css += f'@import url("file://{COLORS_CSS}");\n'
+        css += """
+        @define-color accent_bg_color @accent;
+        @define-color accent_color @accent;
+        @define-color accent_fg_color @on_accent;
+        """
+    css += """
+    .keycap {
+        font-family: "JetBrainsMono Nerd Font", monospace;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 3px 8px;
+        border-radius: 6px;
+        background-color: alpha(currentColor, 0.08);
+        border: 1px solid alpha(currentColor, 0.14);
+    }
+    """
+    prov = Gtk.CssProvider()
+    prov.load_from_string(css)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+
+class ShortcutsApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="hypr.shortcuts")
+        self.win: Adw.ApplicationWindow | None = None
+
+    def do_activate(self) -> None:
+        if self.win is not None:
+            self.win.close()
+            self.win = None
+            return
+
+        apply_theme()
+        self.win = Adw.ApplicationWindow(application=self, title="Shortcuts")
+        self.win.set_default_size(720, 560)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key)
+        self.win.add_controller(key_ctrl)
+
+        toolbar_view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+
+        search = Gtk.SearchEntry(placeholder_text="Filter shortcuts...")
+        search.set_hexpand(True)
+        search.set_max_width_chars(34)
+        header.set_title_widget(search)
+
+        open_btn = Gtk.Button(label="Full Cheat Sheet")
+        open_btn.add_css_class("flat")
+        open_btn.connect("clicked", self._open_cheat_sheet)
+        header.pack_end(open_btn)
+
+        toolbar_view.add_top_bar(header)
+
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        clamp = Adw.Clamp(maximum_size=660, margin_top=12, margin_bottom=18, margin_start=16, margin_end=16)
+        self.content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        clamp.set_child(self.content_box)
+        scroll.set_child(clamp)
+        toolbar_view.set_content(scroll)
+
+        self.win.set_content(toolbar_view)
+        self.all_data = load_binds()
+        self._populate("")
+
+        search.connect("search-changed", lambda e: self._populate(e.get_text()))
+        self.win.connect("close-request", self._on_close)
+        self.win.present()
+        search.grab_focus()
+
+    def _on_close(self, *_args) -> bool:
+        self.win = None
+        return False
+
+    def _on_key(self, _ctrl, keyval, _keycode, _state) -> bool:
+        if keyval == Gdk.KEY_Escape and self.win:
+            self.win.close()
+            return True
+        return False
+
+    def _open_cheat_sheet(self, *_args) -> None:
+        uri = "obsidian://open?path=" + urllib.parse.quote(str(CHEAT_SHEET), safe="")
+        subprocess.Popen(["xdg-open", uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.win:
+            self.win.close()
+
+    def _populate(self, query: str) -> None:
+        child = self.content_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.content_box.remove(child)
+            child = nxt
+
+        q = query.strip().lower()
+        any_shown = False
+        for cat, items in self.all_data.items():
+            matched = [
+                (act, combo)
+                for act, combo in items
+                if not q or q in act.lower() or q in combo.lower() or q in cat.lower()
+            ]
+            if not matched:
+                continue
+            any_shown = True
+            group = Adw.PreferencesGroup(title=GLib.markup_escape_text(cat))
+            for act, combo in matched:
+                row = Adw.ActionRow(title=GLib.markup_escape_text(act))
+                badge = Gtk.Label(label=combo, valign=Gtk.Align.CENTER)
+                badge.add_css_class("keycap")
+                row.add_suffix(badge)
+                group.add(row)
+            self.content_box.append(group)
+
+        if not any_shown:
+            empty = Adw.StatusPage(
+                title="No matching shortcuts",
+                description="Try another keyword or open the full cheat sheet.",
+            )
+            self.content_box.append(empty)
+
+
+if __name__ == "__main__":
+    GLib.set_prgname("hypr.shortcuts")
+    app = ShortcutsApp()
+    sys.exit(app.run(sys.argv))

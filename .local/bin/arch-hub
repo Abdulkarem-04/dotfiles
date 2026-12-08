@@ -1,0 +1,1540 @@
+#!/usr/bin/env python3
+"""Arch Hub: unified GTK4 Layer-Shell control center for Wi-Fi, Bluetooth, Sound, and Power."""
+import ctypes
+import json
+import os
+import pathlib
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import warnings
+
+os.environ.setdefault("GSK_RENDERER", "gl")
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+ctypes.CDLL("libgtk4-layer-shell.so")
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Gtk4LayerShell
+
+HOME = pathlib.Path.home()
+THEME_STATE = HOME / ".config/theme/state.json"
+COLORS_CSS = HOME / ".config/theme/colors.css"
+PREFS_LUA = HOME / ".config/hypr/preferences.lua"
+HYPR_THEME_BIN = HOME / ".local/bin/hypr-theme"
+HYPR_SETTINGS_BIN = HOME / ".local/bin/hypr-settings"
+
+TABS = [
+    ("overview", "Overview", "view-grid-symbolic"),
+    ("wifi", "Wi-Fi", "network-wireless-symbolic"),
+    ("bluetooth", "Bluetooth", "bluetooth-symbolic"),
+    ("sound", "Sound", "audio-volume-high-symbolic"),
+    ("power", "Power", "battery-good-symbolic"),
+]
+
+VALID_TABS = {t[0] for t in TABS}
+
+
+def _split_terse(line: str) -> list[str]:
+    """Split nmcli -t line on unescaped colons and unescape backslash sequences."""
+    parts: list[str] = []
+    cur: list[str] = []
+    esc = False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _run_text(cmd: list[str], timeout: float = 4.0) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def _read_bar_position() -> str:
+    try:
+        text = PREFS_LUA.read_text(errors="ignore")
+        m = re.search(r'\bbar_position\s*=\s*"([^"]+)"', text)
+        if m and m.group(1) in ("top", "bottom"):
+            return m.group(1)
+    except Exception:
+        pass
+    return "top"
+
+
+def _read_theme_mode() -> str:
+    try:
+        return json.loads(THEME_STATE.read_text()).get("mode", "dark")
+    except Exception:
+        return "dark"
+
+
+def _read_battery() -> tuple[str, str]:
+    ps_dir = pathlib.Path("/sys/class/power_supply")
+    if ps_dir.is_dir():
+        for bat in sorted(ps_dir.glob("BAT*")):
+            try:
+                cap = (bat / "capacity").read_text().strip()
+                stat = (bat / "status").read_text().strip()
+                return f"{cap}%", stat
+            except Exception:
+                pass
+    return "--%", "Unknown"
+
+
+def _read_brightness() -> int:
+    rc, out = _run_text(["brightnessctl", "-m"], timeout=2.0)
+    if rc == 0:
+        parts = out.strip().split(",")
+        if len(parts) >= 4:
+            try:
+                return int(parts[3].rstrip("%"))
+            except ValueError:
+                pass
+    return 60
+
+
+def _read_kbd_backlight() -> int | None:
+    rc, out = _run_text(["brightnessctl", "-d", "dell::kbd_backlight", "-m"], timeout=2.0)
+    if rc == 0:
+        parts = out.strip().split(",")
+        if len(parts) >= 3:
+            try:
+                return int(parts[2])
+            except ValueError:
+                pass
+    return None
+
+
+def _read_volume_state(default_target: str = "@DEFAULT_AUDIO_SINK@") -> tuple[int, bool]:
+    rc, out = _run_text(["wpctl", "get-volume", default_target], timeout=2.0)
+    if rc == 0:
+        m = re.search(r"Volume:\s*([0-9.]+)", out)
+        pct = int(round(float(m.group(1)) * 100)) if m else 50
+        muted = "[MUTED]" in out
+        return max(0, min(100, pct)), muted
+    return 50, False
+
+
+def _read_power_profile() -> str:
+    rc, out = _run_text(["powerprofilesctl", "get"], timeout=2.0)
+    val = out.strip()
+    return val if rc == 0 and val in ("power-saver", "balanced", "performance") else "balanced"
+
+
+class ArchHubApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id="hypr.archhub",
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.win: Gtk.Window | None = None
+        self.card: Gtk.Box | None = None
+        self.stack: Gtk.Stack | None = None
+        self.active_tab = "overview"
+        self.tab_buttons: dict[str, Gtk.Button] = {}
+        self.held = False
+        self._updating_sliders = False
+        self._wifi_scanning = False
+        self._bt_scanning = False
+
+        self.css_provider = Gtk.CssProvider()
+        display = Gdk.Display.get_default()
+        if display:
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                self.css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        args = [a.lower() for a in command_line.get_arguments()[1:]]
+        if "--daemon" in args:
+            if not self.held:
+                self.hold()
+                self.held = True
+            self._ensure_window()
+            return 0
+
+        cmd = args[0] if args else "toggle"
+        if cmd == "close":
+            self.hide_hub()
+            return 0
+
+        target = "overview" if cmd == "toggle" else (cmd if cmd in VALID_TABS else "overview")
+        if self.win is not None and self.win.is_visible():
+            if cmd == "toggle" or self.active_tab == target:
+                self.hide_hub()
+            else:
+                self.show_hub(target)
+        else:
+            self.show_hub(target)
+        return 0
+
+    def do_activate(self) -> None:
+        self.show_hub("overview")
+
+    def _refresh_theme(self) -> None:
+        mode = _read_theme_mode()
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if mode == "dark" else Adw.ColorScheme.FORCE_LIGHT
+        )
+        css = ""
+        if COLORS_CSS.exists():
+            css += f'@import url("file://{COLORS_CSS}");\n'
+        css += """
+        @define-color accent_bg_color @accent;
+        @define-color accent_color @accent;
+        @define-color accent_fg_color @on_accent;
+
+        window.hub-win {
+            background: transparent;
+        }
+        .hub-card {
+            background-color: @bg_base;
+            border: 1px solid @border_subtle;
+            border-radius: 16px;
+            padding: 14px;
+            color: @fg_primary;
+        }
+        .hub-section {
+            background-color: @bg_surface;
+            border: 1px solid @border_subtle;
+            border-radius: 12px;
+            padding: 10px 12px;
+        }
+        .hub-row {
+            border-radius: 9px;
+            padding: 6px 8px;
+            transition: background-color 0.14s ease;
+        }
+        .hub-row:hover {
+            background-color: @bg_hover;
+        }
+        .tab-btn {
+            border-radius: 9px;
+            padding: 6px 9px;
+            color: @fg_secondary;
+            background: transparent;
+            font-weight: 500;
+            font-size: 12px;
+        }
+        .tab-btn:hover {
+            background-color: @bg_hover;
+            color: @fg_primary;
+        }
+        .tab-btn.active {
+            background-color: @accent;
+            color: @on_accent;
+            font-weight: 600;
+        }
+        .tile-box {
+            border-radius: 11px;
+            padding: 9px 11px;
+            background-color: @bg_surface;
+            border: 1px solid @border_subtle;
+            transition: all 0.14s ease;
+        }
+        .tile-box.active {
+            background-color: @accent_soft;
+            border-color: @accent;
+        }
+        .tile-main {
+            background: transparent;
+            padding: 0;
+        }
+        .tile-arrow {
+            border-radius: 8px;
+            min-width: 26px;
+            min-height: 26px;
+            padding: 0;
+            color: @fg_secondary;
+            background: transparent;
+        }
+        .tile-arrow:hover {
+            background-color: @bg_hover;
+            color: @fg_primary;
+        }
+        .seg-btn {
+            border-radius: 9px;
+            padding: 7px 10px;
+            background-color: @bg_elevated;
+            border: 1px solid @border_subtle;
+            color: @fg_secondary;
+            font-size: 12px;
+            font-weight: 500;
+        }
+        .seg-btn:hover {
+            background-color: @bg_hover;
+            color: @fg_primary;
+        }
+        .seg-btn.active {
+            background-color: @accent;
+            color: @on_accent;
+            border-color: @accent;
+            font-weight: 600;
+        }
+        .pill-btn {
+            border-radius: 999px;
+            padding: 5px 12px;
+            background-color: @bg_elevated;
+            border: 1px solid @border_subtle;
+            color: @fg_primary;
+            font-size: 12px;
+        }
+        .pill-btn:hover {
+            background-color: @bg_hover;
+        }
+        .pill-btn.primary {
+            background-color: @accent;
+            color: @on_accent;
+            border-color: @accent;
+            font-weight: 600;
+        }
+        .pill-btn.danger:hover {
+            background-color: @urgent;
+            color: @on_urgent;
+        }
+        .title-lbl {
+            color: @fg_primary;
+            font-weight: 600;
+            font-size: 12.5px;
+        }
+        .sub-lbl {
+            color: @fg_muted;
+            font-size: 11px;
+        }
+        scale trough {
+            min-height: 6px;
+            border-radius: 999px;
+            background-color: @bg_elevated;
+        }
+        scale highlight {
+            min-height: 6px;
+            border-radius: 999px;
+            background-color: @accent;
+        }
+        scale slider {
+            min-width: 14px;
+            min-height: 14px;
+            margin: -4px 0;
+            border-radius: 999px;
+            background-color: @fg_primary;
+            border: 2px solid @accent;
+        }
+        """
+        self.css_provider.load_from_string(css)
+
+    def _ensure_window(self) -> None:
+        if self.win is not None:
+            return
+        if not self.held:
+            self.hold()
+            self.held = True
+
+        self.win = Gtk.Window(application=self, title="Arch Hub")
+        self.win.add_css_class("hub-win")
+        self.win.set_decorated(False)
+
+        Gtk4LayerShell.init_for_window(self.win)
+        Gtk4LayerShell.set_namespace(self.win, "arch-hub")
+        Gtk4LayerShell.set_layer(self.win, Gtk4LayerShell.Layer.OVERLAY)
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(self.win, edge, True)
+        Gtk4LayerShell.set_exclusive_zone(self.win, 0)
+        Gtk4LayerShell.set_keyboard_mode(self.win, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect(
+            "key-pressed",
+            lambda _c, kv, _kc, _st: (self.hide_hub() or True) if kv == Gdk.KEY_Escape else False,
+        )
+        self.win.add_controller(key_ctrl)
+
+        overlay = Gtk.Overlay(hexpand=True, vexpand=True)
+        backdrop = Gtk.Box(hexpand=True, vexpand=True)
+        click_bg = Gtk.GestureClick()
+        click_bg.connect("pressed", lambda *_args: self.hide_hub())
+        backdrop.add_controller(click_bg)
+        overlay.set_child(backdrop)
+
+        self.card = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=10,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.START,
+            width_request=430,
+        )
+        self.card.add_css_class("hub-card")
+        overlay.add_overlay(self.card)
+        self.win.set_child(overlay)
+
+        self._build_header()
+        self.stack = Gtk.Stack(
+            transition_type=Gtk.StackTransitionType.CROSSFADE,
+            transition_duration=140,
+            vhomogeneous=False,
+        )
+        self.card.append(self.stack)
+
+        self._build_overview_page()
+        self._build_wifi_page()
+        self._build_bluetooth_page()
+        self._build_sound_page()
+        self._build_power_page()
+
+        threading.Thread(target=self._watch_workspace, daemon=True).start()
+
+    def _watch_workspace(self) -> None:
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        if not sig:
+            return
+        xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        sock_path = f"{xdg}/hypr/{sig}/.socket2.sock"
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(sock_path)
+                    buf = ""
+                    while True:
+                        chunk = s.recv(4096).decode("utf-8", errors="ignore")
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            if line.startswith(("workspace>>", "activespecial>>")):
+                                if self.win and self.win.is_visible():
+                                    GLib.idle_add(self.hide_hub)
+            except Exception:
+                time.sleep(2.0)
+
+    def _build_header(self) -> None:
+        assert self.card is not None
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, homogeneous=True)
+        for key, label, icon_name in TABS:
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            btn.add_css_class("tab-btn")
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5, halign=Gtk.Align.CENTER)
+            inner.append(Gtk.Image.new_from_icon_name(icon_name))
+            inner.append(Gtk.Label(label=label))
+            btn.set_child(inner)
+            btn.connect("clicked", lambda _b, k=key: self.switch_tab(k))
+            self.tab_buttons[key] = btn
+            bar.append(btn)
+        self.card.append(bar)
+
+    def _position_card(self) -> None:
+        if self.card is None:
+            return
+        if _read_bar_position() == "bottom":
+            self.card.set_valign(Gtk.Align.END)
+            self.card.set_margin_top(0)
+            self.card.set_margin_bottom(8)
+        else:
+            self.card.set_valign(Gtk.Align.START)
+            self.card.set_margin_top(8)
+            self.card.set_margin_bottom(0)
+
+    def show_hub(self, tab: str = "overview") -> None:
+        self._ensure_window()
+        self._refresh_theme()
+        self._position_card()
+        self.switch_tab(tab)
+        assert self.win is not None
+        self.win.present()
+
+    def hide_hub(self) -> bool:
+        if self.win is not None and self.win.is_visible():
+            self.win.hide()
+        return True
+
+    def switch_tab(self, tab: str) -> None:
+        if tab not in VALID_TABS:
+            tab = "overview"
+        self.active_tab = tab
+        for k, btn in self.tab_buttons.items():
+            if k == tab:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+        if self.stack:
+            self.stack.set_visible_child_name(tab)
+        if tab == "overview":
+            self._refresh_overview()
+        elif tab == "wifi":
+            self._refresh_wifi()
+        elif tab == "bluetooth":
+            self._refresh_bluetooth()
+        elif tab == "sound":
+            self._refresh_sound()
+        elif tab == "power":
+            self._refresh_power()
+
+    def _spawn_and_hide(self, cmd: list[str]) -> None:
+        self.hide_hub()
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _clear_box(self, box: Gtk.Box) -> None:
+        child = box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            box.remove(child)
+            child = nxt
+
+    # ---- TAB 1: OVERVIEW ----
+    def _build_overview_page(self) -> None:
+        assert self.stack is not None
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+
+        def make_tile(icon: str, title: str, tab_target: str | None, on_toggle):
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            box.add_css_class("tile-box")
+            main_btn = Gtk.Button(hexpand=True)
+            main_btn.add_css_class("flat")
+            main_btn.add_css_class("tile-main")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            img = Gtk.Image.new_from_icon_name(icon)
+            img.set_pixel_size(18)
+            lbl_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            tl = Gtk.Label(label=title, halign=Gtk.Align.START)
+            tl.add_css_class("title-lbl")
+            sl = Gtk.Label(label="...", halign=Gtk.Align.START)
+            sl.add_css_class("sub-lbl")
+            sl.set_ellipsize(3)
+            sl.set_max_width_chars(16)
+            lbl_box.append(tl)
+            lbl_box.append(sl)
+            row.append(img)
+            row.append(lbl_box)
+            main_btn.set_child(row)
+            main_btn.connect("clicked", lambda _b: on_toggle())
+            box.append(main_btn)
+
+            if tab_target:
+                arr = Gtk.Button(icon_name="go-next-symbolic", valign=Gtk.Align.CENTER)
+                arr.add_css_class("flat")
+                arr.add_css_class("tile-arrow")
+                arr.connect("clicked", lambda _b, t=tab_target: self.switch_tab(t))
+                box.append(arr)
+            return box, sl
+
+        self.ov_wifi_box, self.ov_wifi_sub = make_tile(
+            "network-wireless-symbolic", "Wi-Fi", "wifi", self._ov_toggle_wifi
+        )
+        self.ov_bt_box, self.ov_bt_sub = make_tile(
+            "bluetooth-symbolic", "Bluetooth", "bluetooth", self._ov_toggle_bt
+        )
+        self.ov_theme_box, self.ov_theme_sub = make_tile(
+            "weather-clear-night-symbolic", "Appearance", None, self._ov_toggle_theme
+        )
+        self.ov_power_box, self.ov_power_sub = make_tile(
+            "power-profile-balanced-symbolic", "Power Mode", "power", self._ov_cycle_power
+        )
+
+        grid.attach(self.ov_wifi_box, 0, 0, 1, 1)
+        grid.attach(self.ov_bt_box, 1, 0, 1, 1)
+        grid.attach(self.ov_theme_box, 0, 1, 1, 1)
+        grid.attach(self.ov_power_box, 1, 1, 1, 1)
+        root.append(grid)
+
+        # Sliders section
+        sliders = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sliders.add_css_class("hub-section")
+
+        vol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.ov_mute_btn = Gtk.Button(icon_name="audio-volume-high-symbolic")
+        self.ov_mute_btn.add_css_class("flat")
+        self.ov_mute_btn.connect("clicked", self._toggle_mute)
+        self.ov_vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
+        self.ov_vol_scale.set_hexpand(True)
+        self.ov_vol_scale.set_draw_value(False)
+        self.ov_vol_scale.connect("value-changed", self._on_vol_slider)
+        self.ov_vol_lbl = Gtk.Label(label="50%", width_chars=4, xalign=1.0)
+        self.ov_vol_lbl.add_css_class("sub-lbl")
+        snd_more = Gtk.Button(icon_name="go-next-symbolic")
+        snd_more.add_css_class("flat")
+        snd_more.add_css_class("tile-arrow")
+        snd_more.connect("clicked", lambda _b: self.switch_tab("sound"))
+        vol_row.append(self.ov_mute_btn)
+        vol_row.append(self.ov_vol_scale)
+        vol_row.append(self.ov_vol_lbl)
+        vol_row.append(snd_more)
+        sliders.append(vol_row)
+
+        bri_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bri_icon = Gtk.Image.new_from_icon_name("display-brightness-symbolic")
+        bri_icon.set_margin_start(8)
+        bri_icon.set_margin_end(8)
+        self.ov_bri_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 2, 100, 2)
+        self.ov_bri_scale.set_hexpand(True)
+        self.ov_bri_scale.set_draw_value(False)
+        self.ov_bri_scale.connect("value-changed", self._on_bri_slider)
+        self.ov_bri_lbl = Gtk.Label(label="60%", width_chars=4, xalign=1.0)
+        self.ov_bri_lbl.add_css_class("sub-lbl")
+        bri_row.append(bri_icon)
+        bri_row.append(self.ov_bri_scale)
+        bri_row.append(self.ov_bri_lbl)
+        sliders.append(bri_row)
+        root.append(sliders)
+
+        # Media player card (hidden when idle)
+        self.ov_media_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.ov_media_box.add_css_class("hub-section")
+        m_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+        self.ov_media_title = Gtk.Label(label="", halign=Gtk.Align.START)
+        self.ov_media_title.add_css_class("title-lbl")
+        self.ov_media_title.set_ellipsize(3)
+        self.ov_media_title.set_max_width_chars(24)
+        self.ov_media_artist = Gtk.Label(label="", halign=Gtk.Align.START)
+        self.ov_media_artist.add_css_class("sub-lbl")
+        self.ov_media_artist.set_ellipsize(3)
+        self.ov_media_artist.set_max_width_chars(24)
+        m_txt.append(self.ov_media_title)
+        m_txt.append(self.ov_media_artist)
+        self.ov_media_box.append(m_txt)
+
+        m_prev = Gtk.Button(icon_name="media-skip-backward-symbolic")
+        self.ov_media_play = Gtk.Button(icon_name="media-playback-start-symbolic")
+        m_next = Gtk.Button(icon_name="media-skip-forward-symbolic")
+        for mb, act in ((m_prev, "previous"), (self.ov_media_play, "play-pause"), (m_next, "next")):
+            mb.add_css_class("flat")
+            mb.connect("clicked", lambda _b, a=act: self._media_action(a))
+            self.ov_media_box.append(mb)
+        self.ov_media_box.set_visible(False)
+        root.append(self.ov_media_box)
+
+        # Footer action bar
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.ov_bat_lbl = Gtk.Label(label="", halign=Gtk.Align.START, hexpand=True)
+        self.ov_bat_lbl.add_css_class("sub-lbl")
+        footer.append(self.ov_bat_lbl)
+
+        for icon, tip, cmd, danger in (
+            ("emblem-system-symbolic", "Open Settings (Super + I)", [str(HYPR_SETTINGS_BIN)], False),
+            ("system-lock-screen-symbolic", "Lock Screen (Super + L)", ["sh", "-c", "pidof hyprlock || hyprlock"], False),
+            ("weather-clear-night-symbolic", "Sleep", ["systemctl", "suspend"], False),
+            ("system-reboot-symbolic", "Reboot", ["systemctl", "reboot"], False),
+            ("system-shutdown-symbolic", "Shut Down", ["systemctl", "poweroff"], True),
+        ):
+            fb = Gtk.Button(icon_name=icon, tooltip_text=tip)
+            fb.add_css_class("flat")
+            fb.add_css_class("pill-btn")
+            if danger:
+                fb.add_css_class("danger")
+            fb.connect("clicked", lambda _b, c=cmd: self._spawn_and_hide(c))
+            footer.append(fb)
+
+        root.append(footer)
+        self.stack.add_named(root, "overview")
+
+    def _refresh_overview(self) -> None:
+        def worker() -> None:
+            _, wr = _run_text(["nmcli", "radio", "wifi"], timeout=2.0)
+            wifi_on = wr.strip() == "enabled"
+            ssid = "Off"
+            if wifi_on:
+                rc, wout = _run_text(["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"], timeout=2.0)
+                ssid = "Disconnected"
+                if rc == 0:
+                    for line in wout.splitlines():
+                        parts = _split_terse(line)
+                        if len(parts) >= 2 and parts[0] == "yes" and parts[1]:
+                            ssid = parts[1]
+                            break
+
+            _, bshow = _run_text(["bluetoothctl", "show"], timeout=2.0)
+            bt_on = "Powered: yes" in bshow
+            bt_sub = "Off"
+            if bt_on:
+                _, bcon = _run_text(["bluetoothctl", "devices", "Connected"], timeout=2.0)
+                devs = [ln.split(" ", 2)[2] for ln in bcon.splitlines() if ln.startswith("Device ") and len(ln.split(" ", 2)) == 3]
+                bt_sub = ", ".join(devs[:2]) if devs else "On"
+
+            mode = _read_theme_mode()
+            profile = _read_power_profile()
+            vol, muted = _read_volume_state("@DEFAULT_AUDIO_SINK@")
+            bri = _read_brightness()
+            bat_pct, bat_stat = _read_battery()
+
+            mrc, mstat = _run_text(["playerctl", "status"], timeout=1.5)
+            m_playing = mrc == 0 and mstat.strip() in ("Playing", "Paused")
+            m_title, m_artist = "", ""
+            if m_playing:
+                _, mmeta = _run_text(["playerctl", "metadata", "--format", "{{title}}\n{{artist}}"], timeout=1.5)
+                lines = mmeta.splitlines()
+                m_title = lines[0] if lines else ""
+                m_artist = lines[1] if len(lines) > 1 else ""
+
+            def apply_ui() -> bool:
+                self.ov_wifi_sub.set_text(ssid)
+                (self.ov_wifi_box.add_css_class if wifi_on else self.ov_wifi_box.remove_css_class)("active")
+                self.ov_bt_sub.set_text(bt_sub)
+                (self.ov_bt_box.add_css_class if bt_on else self.ov_bt_box.remove_css_class)("active")
+                self.ov_theme_sub.set_text("Dark Mode" if mode == "dark" else "Light Mode")
+                (self.ov_theme_box.add_css_class if mode == "dark" else self.ov_theme_box.remove_css_class)("active")
+                self.ov_power_sub.set_text(profile.replace("-", " ").title())
+                (self.ov_power_box.add_css_class if profile != "balanced" else self.ov_power_box.remove_css_class)("active")
+
+                self._updating_sliders = True
+                self.ov_vol_scale.set_value(vol)
+                self.ov_vol_lbl.set_text(f"{vol}%")
+                self.ov_mute_btn.set_icon_name(
+                    "audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic"
+                )
+                self.ov_bri_scale.set_value(bri)
+                self.ov_bri_lbl.set_text(f"{bri}%")
+                self._updating_sliders = False
+
+                self.ov_bat_lbl.set_text(f"Battery {bat_pct} ({bat_stat})")
+                self.ov_media_box.set_visible(m_playing)
+                if m_playing:
+                    self.ov_media_title.set_text(m_title or "Media Playing")
+                    self.ov_media_artist.set_text(m_artist or "")
+                    self.ov_media_play.set_icon_name(
+                        "media-playback-pause-symbolic" if mstat.strip() == "Playing" else "media-playback-start-symbolic"
+                    )
+                return False
+
+            GLib.idle_add(apply_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ov_toggle_wifi(self) -> None:
+        def worker() -> None:
+            _, wr = _run_text(["nmcli", "radio", "wifi"])
+            nxt = "off" if wr.strip() == "enabled" else "on"
+            _run_text(["nmcli", "radio", "wifi", nxt])
+            time.sleep(0.3)
+            self._refresh_overview()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ov_toggle_bt(self) -> None:
+        def worker() -> None:
+            _, bshow = _run_text(["bluetoothctl", "show"])
+            if "Powered: yes" in bshow:
+                _run_text(["bluetoothctl", "power", "off"])
+            else:
+                _run_text(["rfkill", "unblock", "bluetooth"])
+                _run_text(["bluetoothctl", "power", "on"])
+            time.sleep(0.3)
+            self._refresh_overview()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ov_toggle_theme(self) -> None:
+        def worker() -> None:
+            subprocess.run([str(HYPR_THEME_BIN), "mode", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.idle_add(self._refresh_theme)
+            self._refresh_overview()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ov_cycle_power(self) -> None:
+        order = ["power-saver", "balanced", "performance"]
+        cur = _read_power_profile()
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "balanced"
+        _run_text(["powerprofilesctl", "set", nxt])
+        self._refresh_overview()
+
+    def _on_vol_slider(self, scale: Gtk.Scale) -> None:
+        if self._updating_sliders:
+            return
+        val = int(round(scale.get_value()))
+        self.ov_vol_lbl.set_text(f"{val}%")
+        subprocess.Popen(["wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", f"{val}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _toggle_mute(self, _b) -> None:
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._refresh_overview()
+
+    def _on_bri_slider(self, scale: Gtk.Scale) -> None:
+        if self._updating_sliders:
+            return
+        val = int(round(scale.get_value()))
+        self.ov_bri_lbl.set_text(f"{val}%")
+        subprocess.Popen(["brightnessctl", "-e4", "-n2", "set", f"{val}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _media_action(self, act: str) -> None:
+        subprocess.run(["playerctl", act], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        GLib.timeout_add(180, lambda: (self._refresh_overview(), False)[1])
+
+    # ---- TAB 2: WI-FI ----
+    def _build_wifi_page(self) -> None:
+        assert self.stack is not None
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.add_css_class("hub-section")
+        hlbl = Gtk.Label(label="Wi-Fi Radio", hexpand=True, halign=Gtk.Align.START)
+        hlbl.add_css_class("title-lbl")
+        self.wifi_scan_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Rescan networks")
+        self.wifi_scan_btn.add_css_class("flat")
+        self.wifi_scan_btn.connect("clicked", lambda _b: self._refresh_wifi(rescan=True))
+        self.wifi_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.wifi_switch.connect("state-set", self._on_wifi_switch)
+        hdr.append(hlbl)
+        hdr.append(self.wifi_scan_btn)
+        hdr.append(self.wifi_switch)
+        root.append(hdr)
+
+        self.wifi_status = Gtk.Label(label="", halign=Gtk.Align.START)
+        self.wifi_status.add_css_class("sub-lbl")
+        self.wifi_status.set_visible(False)
+        root.append(self.wifi_status)
+
+        scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            min_content_height=220,
+            max_content_height=310,
+            propagate_natural_height=True,
+        )
+        self.wifi_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll.set_child(self.wifi_list)
+        root.append(scroll)
+
+        adv = Gtk.Button(label="Advanced Network Settings", halign=Gtk.Align.FILL)
+        adv.add_css_class("pill-btn")
+        adv.connect("clicked", lambda _b: self._spawn_and_hide(["nm-connection-editor"]))
+        root.append(adv)
+        self.stack.add_named(root, "wifi")
+
+    def _on_wifi_switch(self, _sw, state: bool) -> bool:
+        def worker() -> None:
+            _run_text(["nmcli", "radio", "wifi", "on" if state else "off"])
+            time.sleep(0.5)
+            self._refresh_wifi(rescan=state)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _refresh_wifi(self, rescan: bool = False) -> None:
+        if self._wifi_scanning:
+            return
+        self._wifi_scanning = True
+        self.wifi_scan_btn.set_sensitive(False)
+        if rescan:
+            self.wifi_status.set_text("Scanning for nearby Wi-Fi networks...")
+            self.wifi_status.set_visible(True)
+
+        def worker() -> None:
+            _, r_out = _run_text(["nmcli", "radio", "wifi"], timeout=2.0)
+            enabled = r_out.strip() == "enabled"
+            nets: list[tuple[bool, str, str, int, bool]] = []
+            if enabled:
+                if rescan:
+                    _run_text(["nmcli", "dev", "wifi", "rescan"], timeout=6.0)
+                _, c_out = _run_text(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"], timeout=3.0)
+                saved = set()
+                for line in c_out.splitlines():
+                    parts = _split_terse(line)
+                    if len(parts) >= 2 and "wireless" in parts[1]:
+                        saved.add(parts[0])
+
+                _, w_out = _run_text(
+                    ["nmcli", "-t", "-f", "ACTIVE,SSID,SECURITY,SIGNAL", "dev", "wifi", "list", "--rescan", "no"],
+                    timeout=4.0,
+                )
+                by_ssid: dict[str, tuple[bool, str, str, int, bool]] = {}
+                for line in w_out.splitlines():
+                    parts = _split_terse(line)
+                    if len(parts) < 4:
+                        continue
+                    active = parts[0] == "yes"
+                    ssid = parts[1].strip()
+                    sec = parts[2].strip()
+                    try:
+                        sig = int(parts[3])
+                    except ValueError:
+                        sig = 0
+                    if not ssid:
+                        continue
+                    prev = by_ssid.get(ssid)
+                    if prev is None:
+                        by_ssid[ssid] = (active, ssid, sec, sig, ssid in saved)
+                    else:
+                        by_ssid[ssid] = (
+                            prev[0] or active,
+                            ssid,
+                            sec or prev[2],
+                            max(prev[3], sig),
+                            prev[4] or (ssid in saved),
+                        )
+                nets = sorted(by_ssid.values(), key=lambda x: (x[0], x[3]), reverse=True)
+
+            def apply_ui() -> bool:
+                self._wifi_scanning = False
+                self.wifi_scan_btn.set_sensitive(True)
+                self._updating_sliders = True
+                self.wifi_switch.set_active(enabled)
+                self._updating_sliders = False
+                if rescan:
+                    self.wifi_status.set_visible(False)
+
+                self._clear_box(self.wifi_list)
+                if not enabled:
+                    lbl = Gtk.Label(label="Wi-Fi is turned off", margin_top=24, margin_bottom=24)
+                    lbl.add_css_class("sub-lbl")
+                    self.wifi_list.append(lbl)
+                    return False
+
+                if not nets:
+                    lbl = Gtk.Label(label="No networks found - click Refresh to scan", margin_top=24, margin_bottom=24)
+                    lbl.add_css_class("sub-lbl")
+                    self.wifi_list.append(lbl)
+                    return False
+
+                for active, ssid, sec, sig, is_saved in nets:
+                    self.wifi_list.append(self._make_wifi_row(active, ssid, sec, sig, is_saved))
+                return False
+
+            GLib.idle_add(apply_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _make_wifi_row(self, active: bool, ssid: str, sec: str, sig: int, is_saved: bool) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        wrap.add_css_class("hub-row")
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        if sig >= 75:
+            icon = "network-wireless-signal-excellent-symbolic"
+        elif sig >= 50:
+            icon = "network-wireless-signal-good-symbolic"
+        elif sig >= 25:
+            icon = "network-wireless-signal-ok-symbolic"
+        else:
+            icon = "network-wireless-signal-weak-symbolic"
+        row.append(Gtk.Image.new_from_icon_name(icon))
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+        nl = Gtk.Label(label=ssid, halign=Gtk.Align.START)
+        nl.add_css_class("title-lbl")
+        nl.set_ellipsize(3)
+        nl.set_max_width_chars(24)
+
+        sec_txt = sec if sec and sec != "--" else "Open"
+        sub_parts = ["Connected" if active else ("Saved" if is_saved else sec_txt), f"{sig}%"]
+        if not active and is_saved and sec and sec != "--":
+            sub_parts.append(sec_txt)
+        sl = Gtk.Label(label=" - ".join(sub_parts), halign=Gtk.Align.START)
+        sl.add_css_class("sub-lbl")
+        info.append(nl)
+        info.append(sl)
+        row.append(info)
+
+        rev = Gtk.Revealer(reveal_child=False)
+        pw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, margin_top=4)
+        pw_entry = Gtk.PasswordEntry(placeholder_text=f"Password for {ssid}", hexpand=True, show_peek_icon=True)
+        join_btn = Gtk.Button(label="Join")
+        join_btn.add_css_class("pill-btn")
+        join_btn.add_css_class("primary")
+        pw_box.append(pw_entry)
+        pw_box.append(join_btn)
+        rev.set_child(pw_box)
+
+        if active:
+            btn = Gtk.Button(label="Disconnect")
+            btn.add_css_class("pill-btn")
+            btn.connect("clicked", lambda _b, s=ssid: self._wifi_disconnect(s))
+            row.append(btn)
+        else:
+            btn = Gtk.Button(label="Connect")
+            btn.add_css_class("pill-btn")
+            if is_saved or sec in ("", "--"):
+                btn.connect("clicked", lambda _b, s=ssid: self._wifi_connect(s, None))
+            else:
+                def on_toggle_pw(_b):
+                    vis = not rev.get_reveal_child()
+                    rev.set_reveal_child(vis)
+                    if vis:
+                        pw_entry.grab_focus()
+
+                btn.connect("clicked", on_toggle_pw)
+                join_btn.connect("clicked", lambda _b, s=ssid, e=pw_entry: self._wifi_connect(s, e.get_text()))
+                pw_entry.connect("activate", lambda e, s=ssid: self._wifi_connect(s, e.get_text()))
+            row.append(btn)
+
+        wrap.append(row)
+        wrap.append(rev)
+        return wrap
+
+    def _wifi_connect(self, ssid: str, password: str | None) -> None:
+        self.wifi_status.set_text(f"Connecting to {ssid}...")
+        self.wifi_status.set_visible(True)
+
+        def worker() -> None:
+            cmd = ["nmcli", "dev", "wifi", "connect", ssid]
+            if password is not None:
+                cmd.extend(["password", password])
+            rc, out = _run_text(cmd, timeout=18.0)
+
+            def done() -> bool:
+                if rc == 0:
+                    self.wifi_status.set_visible(False)
+                else:
+                    msg = out.strip().splitlines()[-1] if out.strip() else "Connection failed"
+                    self.wifi_status.set_text(msg)
+                    self.wifi_status.set_visible(True)
+                self._refresh_wifi(rescan=False)
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _wifi_disconnect(self, ssid: str) -> None:
+        self.wifi_status.set_text(f"Disconnecting {ssid}...")
+        self.wifi_status.set_visible(True)
+
+        def worker() -> None:
+            _run_text(["nmcli", "connection", "down", ssid], timeout=6.0)
+            GLib.idle_add(lambda: (self.wifi_status.set_visible(False), self._refresh_wifi(False), False)[2])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---- TAB 3: BLUETOOTH ----
+    def _build_bluetooth_page(self) -> None:
+        assert self.stack is not None
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.add_css_class("hub-section")
+        hlbl = Gtk.Label(label="Bluetooth", hexpand=True, halign=Gtk.Align.START)
+        hlbl.add_css_class("title-lbl")
+        self.bt_scan_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Scan nearby devices (6s)")
+        self.bt_scan_btn.add_css_class("flat")
+        self.bt_scan_btn.connect("clicked", lambda _b: self._refresh_bluetooth(scan=True))
+        self.bt_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.bt_switch.connect("state-set", self._on_bt_switch)
+        hdr.append(hlbl)
+        hdr.append(self.bt_scan_btn)
+        hdr.append(self.bt_switch)
+        root.append(hdr)
+
+        self.bt_status = Gtk.Label(label="", halign=Gtk.Align.START)
+        self.bt_status.add_css_class("sub-lbl")
+        self.bt_status.set_visible(False)
+        root.append(self.bt_status)
+
+        scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            min_content_height=220,
+            max_content_height=310,
+            propagate_natural_height=True,
+        )
+        self.bt_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll.set_child(self.bt_list)
+        root.append(scroll)
+
+        adv = Gtk.Button(label="Bluetooth Manager", halign=Gtk.Align.FILL)
+        adv.add_css_class("pill-btn")
+        adv.connect("clicked", lambda _b: self._spawn_and_hide(["blueman-manager"]))
+        root.append(adv)
+        self.stack.add_named(root, "bluetooth")
+
+    def _on_bt_switch(self, _sw, state: bool) -> bool:
+        def worker() -> None:
+            if state:
+                _run_text(["rfkill", "unblock", "bluetooth"])
+                _run_text(["bluetoothctl", "power", "on"])
+            else:
+                _run_text(["bluetoothctl", "power", "off"])
+            time.sleep(0.4)
+            self._refresh_bluetooth(scan=False)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _bt_icon_for(self, hint: str) -> str:
+        h = hint.lower()
+        if "head" in h or "audio" in h:
+            return "audio-headphones-symbolic"
+        if "mouse" in h:
+            return "input-mouse-symbolic"
+        if "keyboard" in h:
+            return "input-keyboard-symbolic"
+        if "phone" in h:
+            return "phone-symbolic"
+        return "bluetooth-symbolic"
+
+    def _refresh_bluetooth(self, scan: bool = False) -> None:
+        if self._bt_scanning:
+            return
+        self._bt_scanning = True
+        self.bt_scan_btn.set_sensitive(False)
+        if scan:
+            self.bt_status.set_text("Scanning for nearby Bluetooth devices...")
+            self.bt_status.set_visible(True)
+
+        def worker() -> None:
+            _, bshow = _run_text(["bluetoothctl", "show"], timeout=2.0)
+            powered = "Powered: yes" in bshow
+            if scan and powered:
+                _run_text(["bluetoothctl", "--timeout", "5", "scan", "on"], timeout=7.0)
+
+            _, paired_out = _run_text(["bluetoothctl", "devices", "Paired"], timeout=2.0)
+            paired_macs = set()
+            devices: list[tuple[bool, bool, str, str, str, str | None]] = []
+
+            def parse_devs(raw: str) -> list[tuple[str, str]]:
+                res = []
+                for ln in raw.splitlines():
+                    if ln.startswith("Device "):
+                        parts = ln.split(" ", 2)
+                        if len(parts) == 3:
+                            res.append((parts[1], parts[2]))
+                return res
+
+            for mac, _n in parse_devs(paired_out):
+                paired_macs.add(mac)
+
+            _, all_out = _run_text(["bluetoothctl", "devices"], timeout=2.0)
+            merged: list[tuple[str, str, bool]] = []
+            seen_macs = set()
+            for mac, name in parse_devs(paired_out):
+                seen_macs.add(mac)
+                merged.append((mac, name, True))
+            extra = 0
+            for mac, name in parse_devs(all_out):
+                if mac not in seen_macs and extra < 12:
+                    seen_macs.add(mac)
+                    merged.append((mac, name, False))
+                    extra += 1
+
+            for mac, name, is_paired in merged:
+                _, info = _run_text(["bluetoothctl", "info", mac], timeout=1.5)
+                connected = "Connected: yes" in info
+                icon_m = re.search(r"Icon:\s*(\S+)", info)
+                bat_m = re.search(r"Battery Percentage:.*\((\d+)\)", info)
+                devices.append((
+                    connected,
+                    is_paired,
+                    mac,
+                    name,
+                    self._bt_icon_for(icon_m.group(1) if icon_m else name),
+                    bat_m.group(1) if bat_m else None,
+                ))
+
+            devices.sort(key=lambda d: (d[0], d[1]), reverse=True)
+
+            def apply_ui() -> bool:
+                self._bt_scanning = False
+                self.bt_scan_btn.set_sensitive(True)
+                self._updating_sliders = True
+                self.bt_switch.set_active(powered)
+                self._updating_sliders = False
+                if scan:
+                    self.bt_status.set_visible(False)
+
+                self._clear_box(self.bt_list)
+                if not devices:
+                    lbl = Gtk.Label(
+                        label="Bluetooth off" if not powered else "No devices yet - click Refresh to scan",
+                        margin_top=24,
+                        margin_bottom=24,
+                    )
+                    lbl.add_css_class("sub-lbl")
+                    self.bt_list.append(lbl)
+                    return False
+
+                for conn, paired, mac, name, icon_name, bat in devices:
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    row.add_css_class("hub-row")
+                    row.append(Gtk.Image.new_from_icon_name(icon_name))
+
+                    info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+                    nl = Gtk.Label(label=name, halign=Gtk.Align.START)
+                    nl.add_css_class("title-lbl")
+                    nl.set_ellipsize(3)
+                    nl.set_max_width_chars(24)
+
+                    status_bits = ["Connected" if conn else ("Paired" if paired else "Available")]
+                    if bat:
+                        status_bits.append(f"Battery {bat}%")
+                    sl = Gtk.Label(label=" - ".join(status_bits), halign=Gtk.Align.START)
+                    sl.add_css_class("sub-lbl")
+                    info_box.append(nl)
+                    info_box.append(sl)
+                    row.append(info_box)
+
+                    if conn:
+                        btn = Gtk.Button(label="Disconnect")
+                        btn.add_css_class("pill-btn")
+                        btn.connect("clicked", lambda _b, m=mac, n=name: self._bt_action("disconnect", m, n, powered))
+                    elif paired:
+                        btn = Gtk.Button(label="Connect")
+                        btn.add_css_class("pill-btn")
+                        btn.connect("clicked", lambda _b, m=mac, n=name: self._bt_action("connect", m, n, powered))
+                    else:
+                        btn = Gtk.Button(label="Pair & Connect")
+                        btn.add_css_class("pill-btn")
+                        btn.add_css_class("primary")
+                        btn.connect("clicked", lambda _b, m=mac, n=name: self._bt_action("pair", m, n, powered))
+                    row.append(btn)
+                    self.bt_list.append(row)
+                return False
+
+            GLib.idle_add(apply_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _bt_action(self, action: str, mac: str, name: str, powered: bool) -> None:
+        self.bt_status.set_text(f"{action.title()} {name}...")
+        self.bt_status.set_visible(True)
+
+        def worker() -> None:
+            if action in ("connect", "pair") and not powered:
+                _run_text(["rfkill", "unblock", "bluetooth"])
+                _run_text(["bluetoothctl", "power", "on"])
+                time.sleep(0.5)
+            if action == "disconnect":
+                rc, out = _run_text(["bluetoothctl", "disconnect", mac], timeout=8.0)
+            elif action == "pair":
+                _run_text(["bluetoothctl", "pair", mac], timeout=12.0)
+                _run_text(["bluetoothctl", "trust", mac], timeout=4.0)
+                rc, out = _run_text(["bluetoothctl", "connect", mac], timeout=10.0)
+            else:
+                rc, out = _run_text(["bluetoothctl", "connect", mac], timeout=10.0)
+
+            def done() -> bool:
+                if rc == 0:
+                    self.bt_status.set_visible(False)
+                else:
+                    self.bt_status.set_text(f"Could not {action} {name}")
+                    self.bt_status.set_visible(True)
+                self._refresh_bluetooth(scan=False)
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---- TAB 4: SOUND ----
+    def _build_sound_page(self) -> None:
+        assert self.stack is not None
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        # Output slider
+        out_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        out_sec.add_css_class("hub-section")
+        ol = Gtk.Label(label="Output Volume", halign=Gtk.Align.START)
+        ol.add_css_class("title-lbl")
+        out_sec.append(ol)
+
+        orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.snd_mute_btn = Gtk.Button(icon_name="audio-volume-high-symbolic")
+        self.snd_mute_btn.add_css_class("flat")
+        self.snd_mute_btn.connect("clicked", lambda _b: (
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+            self._refresh_sound(),
+        ))
+        self.snd_vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
+        self.snd_vol_scale.set_hexpand(True)
+        self.snd_vol_scale.set_draw_value(False)
+        self.snd_vol_scale.connect("value-changed", self._on_snd_vol_slider)
+        self.snd_vol_lbl = Gtk.Label(label="50%", width_chars=4, xalign=1.0)
+        self.snd_vol_lbl.add_css_class("sub-lbl")
+        orow.append(self.snd_mute_btn)
+        orow.append(self.snd_vol_scale)
+        orow.append(self.snd_vol_lbl)
+        out_sec.append(orow)
+
+        self.sink_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        out_sec.append(self.sink_list)
+        root.append(out_sec)
+
+        # Input slider + mics
+        in_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        in_sec.add_css_class("hub-section")
+        il = Gtk.Label(label="Microphone", halign=Gtk.Align.START)
+        il.add_css_class("title-lbl")
+        in_sec.append(il)
+
+        irow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.mic_mute_btn = Gtk.Button(icon_name="audio-input-microphone-symbolic")
+        self.mic_mute_btn.add_css_class("flat")
+        self.mic_mute_btn.connect("clicked", lambda _b: (
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+            self._refresh_sound(),
+        ))
+        self.mic_vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
+        self.mic_vol_scale.set_hexpand(True)
+        self.mic_vol_scale.set_draw_value(False)
+        self.mic_vol_scale.connect("value-changed", self._on_mic_vol_slider)
+        self.mic_vol_lbl = Gtk.Label(label="50%", width_chars=4, xalign=1.0)
+        self.mic_vol_lbl.add_css_class("sub-lbl")
+        irow.append(self.mic_mute_btn)
+        irow.append(self.mic_vol_scale)
+        irow.append(self.mic_vol_lbl)
+        in_sec.append(irow)
+
+        self.source_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        in_sec.append(self.source_list)
+        root.append(in_sec)
+
+        adv = Gtk.Button(label="Per-App Volume Mixer (pavucontrol)", halign=Gtk.Align.FILL)
+        adv.add_css_class("pill-btn")
+        adv.connect("clicked", lambda _b: self._spawn_and_hide(["pavucontrol"]))
+        root.append(adv)
+        self.stack.add_named(root, "sound")
+
+    def _clean_audio_desc(self, desc: str) -> str:
+        s = re.sub(r"^.*?Chipset Family HD Audio\s*", "", desc).strip()
+        return s or desc
+
+    def _refresh_sound(self) -> None:
+        def worker() -> None:
+            svol, smuted = _read_volume_state("@DEFAULT_AUDIO_SINK@")
+            mvol, mmuted = _read_volume_state("@DEFAULT_AUDIO_SOURCE@")
+            _, def_sink = _run_text(["pactl", "get-default-sink"])
+            _, def_src = _run_text(["pactl", "get-default-source"])
+            def_sink = def_sink.strip()
+            def_src = def_src.strip()
+
+            sinks, sources = [], []
+            rc1, sout = _run_text(["pactl", "-f", "json", "list", "sinks"])
+            if rc1 == 0:
+                try:
+                    for item in json.loads(sout):
+                        sinks.append((item.get("name", ""), self._clean_audio_desc(item.get("description", ""))))
+                except Exception:
+                    pass
+            rc2, iout = _run_text(["pactl", "-f", "json", "list", "sources"])
+            if rc2 == 0:
+                try:
+                    for item in json.loads(iout):
+                        nm = item.get("name", "")
+                        if not nm.endswith(".monitor"):
+                            sources.append((nm, self._clean_audio_desc(item.get("description", ""))))
+                except Exception:
+                    pass
+
+            def apply_ui() -> bool:
+                self._updating_sliders = True
+                self.snd_vol_scale.set_value(svol)
+                self.snd_vol_lbl.set_text(f"{svol}%")
+                self.snd_mute_btn.set_icon_name(
+                    "audio-volume-muted-symbolic" if smuted else "audio-volume-high-symbolic"
+                )
+                self.mic_vol_scale.set_value(mvol)
+                self.mic_vol_lbl.set_text(f"{mvol}%")
+                self.mic_mute_btn.set_icon_name(
+                    "microphone-sensitivity-muted-symbolic" if mmuted else "audio-input-microphone-symbolic"
+                )
+                self._updating_sliders = False
+
+                self._clear_box(self.sink_list)
+                for name, desc in sinks:
+                    b = Gtk.Button()
+                    b.add_css_class("flat")
+                    b.add_css_class("hub-row")
+                    r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    lbl = Gtk.Label(label=desc, hexpand=True, halign=Gtk.Align.START)
+                    lbl.set_ellipsize(3)
+                    lbl.set_max_width_chars(34)
+                    r.append(lbl)
+                    if name == def_sink:
+                        r.append(Gtk.Image.new_from_icon_name("object-select-symbolic"))
+                    b.set_child(r)
+                    b.connect("clicked", lambda _b, n=name: self._select_sink(n))
+                    self.sink_list.append(b)
+
+                self._clear_box(self.source_list)
+                for name, desc in sources:
+                    b = Gtk.Button()
+                    b.add_css_class("flat")
+                    b.add_css_class("hub-row")
+                    r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    lbl = Gtk.Label(label=desc, hexpand=True, halign=Gtk.Align.START)
+                    lbl.set_ellipsize(3)
+                    lbl.set_max_width_chars(34)
+                    r.append(lbl)
+                    if name == def_src:
+                        r.append(Gtk.Image.new_from_icon_name("object-select-symbolic"))
+                    b.set_child(r)
+                    b.connect("clicked", lambda _b, n=name: self._select_source(n))
+                    self.source_list.append(b)
+                return False
+
+            GLib.idle_add(apply_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_snd_vol_slider(self, scale: Gtk.Scale) -> None:
+        if self._updating_sliders:
+            return
+        val = int(round(scale.get_value()))
+        self.snd_vol_lbl.set_text(f"{val}%")
+        subprocess.Popen(["wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", f"{val}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _on_mic_vol_slider(self, scale: Gtk.Scale) -> None:
+        if self._updating_sliders:
+            return
+        val = int(round(scale.get_value()))
+        self.mic_vol_lbl.set_text(f"{val}%")
+        subprocess.Popen(["wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SOURCE@", f"{val}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _select_sink(self, name: str) -> None:
+        _run_text(["pactl", "set-default-sink", name])
+        rc, raw = _run_text(["pactl", "-f", "json", "list", "sink-inputs"])
+        if rc == 0:
+            try:
+                for si in json.loads(raw):
+                    _run_text(["pactl", "move-sink-input", str(si["index"]), name])
+            except Exception:
+                pass
+        self._refresh_sound()
+
+    def _select_source(self, name: str) -> None:
+        _run_text(["pactl", "set-default-source", name])
+        self._refresh_sound()
+
+    # ---- TAB 5: POWER & DISPLAY ----
+    def _build_power_page(self) -> None:
+        assert self.stack is not None
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        # Battery summary
+        bat_sec = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bat_sec.add_css_class("hub-section")
+        bat_sec.append(Gtk.Image.new_from_icon_name("battery-good-symbolic"))
+        self.pwr_bat_lbl = Gtk.Label(label="Battery --%", hexpand=True, halign=Gtk.Align.START)
+        self.pwr_bat_lbl.add_css_class("title-lbl")
+        bat_sec.append(self.pwr_bat_lbl)
+        root.append(bat_sec)
+
+        # Power Profile segmented control
+        prof_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        prof_sec.add_css_class("hub-section")
+        pl = Gtk.Label(label="Power Profile", halign=Gtk.Align.START)
+        pl.add_css_class("title-lbl")
+        prof_sec.append(pl)
+
+        prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+        self.prof_buttons: dict[str, Gtk.Button] = {}
+        for key, label in (
+            ("power-saver", "Power Saver"),
+            ("balanced", "Balanced"),
+            ("performance", "Performance"),
+        ):
+            b = Gtk.Button(label=label)
+            b.add_css_class("seg-btn")
+            b.connect("clicked", lambda _b, k=key: (_run_text(["powerprofilesctl", "set", k]), self._refresh_power()))
+            self.prof_buttons[key] = b
+            prow.append(b)
+        prof_sec.append(prow)
+        root.append(prof_sec)
+
+        # Screen brightness + keyboard backlight
+        disp_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        disp_sec.add_css_class("hub-section")
+        dl = Gtk.Label(label="Display & Keyboard Backlight", halign=Gtk.Align.START)
+        dl.add_css_class("title-lbl")
+        disp_sec.append(dl)
+
+        brow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        brow.append(Gtk.Image.new_from_icon_name("display-brightness-symbolic"))
+        self.pwr_bri_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 2, 100, 2)
+        self.pwr_bri_scale.set_hexpand(True)
+        self.pwr_bri_scale.set_draw_value(False)
+        self.pwr_bri_scale.connect("value-changed", self._on_pwr_bri_slider)
+        self.pwr_bri_lbl = Gtk.Label(label="60%", width_chars=4, xalign=1.0)
+        self.pwr_bri_lbl.add_css_class("sub-lbl")
+        brow.append(self.pwr_bri_scale)
+        brow.append(self.pwr_bri_lbl)
+        disp_sec.append(brow)
+
+        self.kbd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+        self.kbd_buttons: dict[int, Gtk.Button] = {}
+        for lvl, label in ((0, "Keys Off"), (1, "Keys Low"), (2, "Keys High")):
+            b = Gtk.Button(label=label)
+            b.add_css_class("seg-btn")
+            b.connect(
+                "clicked",
+                lambda _b, lv=lvl: (_run_text(["brightnessctl", "-d", "dell::kbd_backlight", "set", str(lv)]), self._refresh_power()),
+            )
+            self.kbd_buttons[lvl] = b
+            self.kbd_row.append(b)
+        disp_sec.append(self.kbd_row)
+        root.append(disp_sec)
+
+        # Session actions
+        sess_sec = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+        for label, cmd, danger in (
+            ("Lock", ["sh", "-c", "pidof hyprlock || hyprlock"], False),
+            ("Sleep", ["systemctl", "suspend"], False),
+            ("Hibernate", ["systemctl", "hibernate"], False),
+            ("Reboot", ["systemctl", "reboot"], False),
+            ("Shut Down", ["systemctl", "poweroff"], True),
+        ):
+            b = Gtk.Button(label=label)
+            b.add_css_class("pill-btn")
+            if danger:
+                b.add_css_class("danger")
+            b.connect("clicked", lambda _b, c=cmd: self._spawn_and_hide(c))
+            sess_sec.append(b)
+        root.append(sess_sec)
+
+        self.stack.add_named(root, "power")
+
+    def _on_pwr_bri_slider(self, scale: Gtk.Scale) -> None:
+        if self._updating_sliders:
+            return
+        val = int(round(scale.get_value()))
+        self.pwr_bri_lbl.set_text(f"{val}%")
+        subprocess.Popen(["brightnessctl", "-e4", "-n2", "set", f"{val}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _refresh_power(self) -> None:
+        bat_pct, bat_stat = _read_battery()
+        prof = _read_power_profile()
+        bri = _read_brightness()
+        kbd = _read_kbd_backlight()
+
+        self.pwr_bat_lbl.set_text(f"Battery {bat_pct} - {bat_stat}")
+        for k, b in self.prof_buttons.items():
+            (b.add_css_class if k == prof else b.remove_css_class)("active")
+
+        self._updating_sliders = True
+        self.pwr_bri_scale.set_value(bri)
+        self.pwr_bri_lbl.set_text(f"{bri}%")
+        self._updating_sliders = False
+
+        if kbd is None:
+            self.kbd_row.set_visible(False)
+        else:
+            self.kbd_row.set_visible(True)
+            for lv, b in self.kbd_buttons.items():
+                (b.add_css_class if lv == kbd else b.remove_css_class)("active")
+
+
+if __name__ == "__main__":
+    GLib.set_prgname("arch-hub")
+    app = ArchHubApp()
+    sys.exit(app.run(sys.argv))

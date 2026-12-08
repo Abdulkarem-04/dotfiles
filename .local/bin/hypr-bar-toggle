@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+STATE_FILE="$HOME/.cache/hypr-waybar-hidden"
+mkdir -p "$HOME/.cache"
+if ! pgrep -x waybar >/dev/null; then
+    echo "0" > "$STATE_FILE"
+    hyprctl dispatch 'hl.dsp.exec_cmd("waybar")' >/dev/null 2>&1
+    exit 0
+fi
+cur=$(cat "$STATE_FILE" 2>/dev/null || echo "0")
+if [[ "$cur" == "1" ]]; then
+    echo "0" > "$STATE_FILE"
+else
+    echo "1" > "$STATE_FILE"
+fi
+pkill -SIGUSR1 -x waybar
