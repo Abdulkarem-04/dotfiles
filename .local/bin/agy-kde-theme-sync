@@ -138,10 +138,11 @@ def build_theme(rgb: tuple[int, int, int]) -> dict:
 
     return {
         "name": "KDE Vivid",
-        "base": "terminal",
+        "base": "dark",
         "light": False,
         "paintScreen": False,
         "colors": {
+            "bg": "none",
             "fg": "#ffffff",
             "accent": accent_hex,
             "border": border_hex,
