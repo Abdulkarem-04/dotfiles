@@ -10,13 +10,12 @@ import colorsys
 import json
 import os
 import re
-import sys
 import tempfile
 from pathlib import Path
 
 KDEGLOBALS_PATH = Path.home() / ".config" / "kdeglobals"
 THEME_PATH = Path.home() / ".gemini" / "antigravity-cli" / "themes" / "kde-vivid.json"
-DEFAULT_ACCENT_RGB = (56, 189, 248)  # Electric sky cyan fallback
+DEFAULT_ACCENT_RGB = (255, 59, 92)  # Vivid electric crimson fallback
 
 
 def parse_rgb(raw: str) -> tuple[int, int, int] | None:
@@ -60,6 +59,11 @@ def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return max(lo, min(hi, x))
 
 
+def hue_dist(h1: float, h2: float) -> float:
+    d = abs((h1 - h2) % 1.0)
+    return min(d, 1.0 - d)
+
+
 def relative_luminance(rgb: tuple[int, int, int]) -> float:
     def lin(c: int) -> float:
         s = c / 255.0
@@ -69,8 +73,18 @@ def relative_luminance(rgb: tuple[int, int, int]) -> float:
     return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 
 
+def contrast_on_black(rgb: tuple[int, int, int]) -> float:
+    return (relative_luminance(rgb) + 0.05) / 0.05
+
+
 def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
     return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def hex_to_hue(hex_color: str) -> float:
+    r, g, b = (int(hex_color[i : i + 2], 16) / 255.0 for i in (1, 3, 5))
+    h, _, _ = colorsys.rgb_to_hls(r, g, b)
+    return h
 
 
 def hsl_to_rgb(h: float, l: float, s: float) -> tuple[int, int, int]:
@@ -78,78 +92,93 @@ def hsl_to_rgb(h: float, l: float, s: float) -> tuple[int, int, int]:
     return (round(r * 255), round(g * 255), round(b * 255))
 
 
-def lift_accent_for_dark(rgb: tuple[int, int, int]) -> tuple[str, str]:
-    """Keep KDE accent hue vivid while guaranteeing crisp contrast on dark/black terminals.
+def lift_accent_for_dark(rgb: tuple[int, int, int]) -> tuple[str, str, float, float]:
+    """Keep KDE accent saturated and electric rather than washed-out pastel on #000000.
 
-    Returns (accent_hex, border_hex).
+    Returns (accent_hex, border_hex, hue, sat).
     """
     r, g, b = (c / 255.0 for c in rgb)
     h, l, s = colorsys.rgb_to_hls(r, g, b)
 
-    if s >= 0.08:
-        vivid_s = clamp(max(s, 0.78), 0.78, 0.94)
-    else:
-        vivid_s = s
-
-    # Target strong readability against #000000 (WCAG contrast >= 6.0 -> luminance >= 0.25)
-    target_l = clamp(l, 0.62, 0.78)
+    vivid_s = 0.96 if s >= 0.08 else s
+    target_l = clamp(l, 0.56, 0.66)
     accent_rgb = hsl_to_rgb(h, target_l, vivid_s)
-    while relative_luminance(accent_rgb) < 0.25 and target_l < 0.90:
-        target_l += 0.02
+    # Guarantee crisp readability without over-lightening red/blue into chalky pastels
+    while contrast_on_black(accent_rgb) < 5.5 and target_l < 0.88:
+        target_l += 0.015
         accent_rgb = hsl_to_rgb(h, target_l, vivid_s)
 
-    # Tinted border derived from the accent hue so panels echo the wallpaper cleanly
-    border_s = clamp(s * 0.45, 0.14, 0.36) if s >= 0.08 else 0.0
-    border_rgb = hsl_to_rgb(h, 0.27, border_s)
+    border_s = clamp(s * 0.72, 0.35, 0.75) if s >= 0.08 else 0.0
+    border_rgb = hsl_to_rgb(h, 0.34, border_s)
 
-    return rgb_to_hex(accent_rgb), rgb_to_hex(border_rgb)
+    return rgb_to_hex(accent_rgb), rgb_to_hex(border_rgb), h, s
+
+
+def pick_distinct_color(candidates: list[str], avoid_hues: list[float], min_gap: float = 0.11) -> str:
+    """Pick the first candidate whose hue stays visually distinct from active accent/links."""
+    for hex_color in candidates:
+        h = hex_to_hue(hex_color)
+        if all(hue_dist(h, ah) >= min_gap for ah in avoid_hues):
+            return hex_color
+    return candidates[0]
 
 
 def build_theme(rgb: tuple[int, int, int]) -> dict:
-    accent_hex, border_hex = lift_accent_for_dark(rgb)
+    accent_hex, border_hex, acc_h, acc_s = lift_accent_for_dark(rgb)
+    avoid = [acc_h] if acc_s >= 0.08 else []
+
+    # High-contrast, non-blue links so paths/URLs stay crisp and never blend into dark black
+    link_hex = pick_distinct_color(["#00f0ff", "#ffe600", "#00ffaa"], avoid, min_gap=0.09)
+    # Distinct user prompt color that never collides with either links or the KDE accent
+    user_hex = pick_distinct_color(
+        ["#ffd400", "#ff5fd7", "#00ff87", "#ff8c00"],
+        avoid + [hex_to_hue(link_hex)],
+        min_gap=0.10,
+    )
+
     return {
         "name": "KDE Vivid",
         "base": "terminal",
         "light": False,
         "paintScreen": False,
         "colors": {
-            "fg": "#f5f7fa",
+            "fg": "#ffffff",
             "accent": accent_hex,
             "border": border_hex,
-            "userFg": "#38bdf8",
-            "agentFg": "#34d399",
-            "addFg": "#4ade80",
-            "addBg": "#0b2b18",
-            "addWordBg": "#14532d",
-            "removeFg": "#fb7185",
-            "removeBg": "#341016",
-            "removeWordBg": "#6b1d28",
-            "lineNumFg": "#6b7280",
-            "toolFg": "#c084fc",
-            "taskFg": "#facc15",
-            "errorFg": "#ff5c5c",
-            "warningFg": "#fb923c",
-            "linkFg": "#60a5fa",
-            "mutedFg": "#a1a1aa",
-            "dimFg": "#71717a",
-            "hoverBg": "#181c22",
-            "searchBg": "#423300",
-            "searchActiveBg": "#7a5c00",
+            "userFg": user_hex,
+            "agentFg": "#00ff87",
+            "addFg": "#00ff66",
+            "addBg": "#003318",
+            "addWordBg": "#005c2b",
+            "removeFg": "#ff3b5c",
+            "removeBg": "#3b0a14",
+            "removeWordBg": "#701225",
+            "lineNumFg": "#808898",
+            "toolFg": "#d966ff",
+            "taskFg": "#ffe600",
+            "errorFg": "#ff3344",
+            "warningFg": "#ff9900",
+            "linkFg": link_hex,
+            "mutedFg": "#cccccc",
+            "dimFg": "#949494",
+            "hoverBg": "#1c222b",
+            "searchBg": "#4d3800",
+            "searchActiveBg": "#8a6500",
         },
         "code": {
-            "keyword": "#f472b6",
-            "string": "#4ade80",
-            "comment": "#7e8a9a",
-            "number": "#fb923c",
-            "type": "#facc15",
-            "func": "#38bdf8",
-            "atom": "#c084fc",
-            "variable": "#f3f4f6",
-            "builtin": "#2dd4bf",
-            "operator": "#fb7185",
-            "meta": "#a78bfa",
-            "property": "#7dd3fc",
-            "tag": "#ff6b6b",
+            "keyword": "#ff5fd7",
+            "string": "#00ff66",
+            "comment": "#8c96a8",
+            "number": "#ff9900",
+            "type": "#ffe600",
+            "func": "#00e5ff",
+            "atom": "#c77dff",
+            "variable": "#ffffff",
+            "builtin": "#00ffb3",
+            "operator": "#ff4d6d",
+            "meta": "#b388ff",
+            "property": "#70f0ff",
+            "tag": "#ff595e",
         },
     }
 
@@ -185,7 +214,8 @@ def main() -> int:
     state = "updated" if changed else "unchanged"
     print(
         f"kde-vivid.json {state}: source={rgb_to_hex(rgb)} "
-        f"accent={theme['colors']['accent']} border={theme['colors']['border']}"
+        f"accent={theme['colors']['accent']} user={theme['colors']['userFg']} "
+        f"link={theme['colors']['linkFg']} border={theme['colors']['border']}"
     )
     return 0
 
