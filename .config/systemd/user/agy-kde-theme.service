@@ -1,0 +1,6 @@
+[Unit]
+Description=Sync KDE Plasma AccentColor into Antigravity CLI custom theme
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agy-kde-theme-sync

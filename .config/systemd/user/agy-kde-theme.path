@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch KDE Plasma kdeglobals for AccentColor changes
+
+[Path]
+PathChanged=%h/.config/kdeglobals
+
+[Install]
+WantedBy=default.target

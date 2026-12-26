@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Sync KDE Plasma AccentColor from ~/.config/kdeglobals into an Antigravity CLI custom theme.
+
+Writes ~/.gemini/antigravity-cli/themes/kde-vivid.json atomically and skips writes
+when the generated theme JSON is unchanged so unrelated kdeglobals updates do not
+trigger unnecessary reloads.
+"""
+
+import colorsys
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+KDEGLOBALS_PATH = Path.home() / ".config" / "kdeglobals"
+THEME_PATH = Path.home() / ".gemini" / "antigravity-cli" / "themes" / "kde-vivid.json"
+DEFAULT_ACCENT_RGB = (56, 189, 248)  # Electric sky cyan fallback
+
+
+def parse_rgb(raw: str) -> tuple[int, int, int] | None:
+    match = re.match(r"^\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*$", raw)
+    if not match:
+        return None
+    r, g, b = (int(match.group(i)) for i in (1, 2, 3))
+    if all(0 <= c <= 255 for c in (r, g, b)):
+        return (r, g, b)
+    return None
+
+
+def read_kde_accent(path: Path = KDEGLOBALS_PATH) -> tuple[int, int, int]:
+    if not path.is_file():
+        return DEFAULT_ACCENT_RGB
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return DEFAULT_ACCENT_RGB
+
+    in_general = False
+    primary = None
+    fallback = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_general = stripped == "[General]"
+            continue
+        if not in_general or "=" not in stripped:
+            continue
+        key, value = (part.strip() for part in stripped.split("=", 1))
+        if key == "AccentColor":
+            primary = parse_rgb(value)
+        elif key == "LastUsedCustomAccentColor":
+            fallback = parse_rgb(value)
+
+    return primary or fallback or DEFAULT_ACCENT_RGB
+
+
+def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, x))
+
+
+def relative_luminance(rgb: tuple[int, int, int]) -> float:
+    def lin(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    r, g, b = rgb
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def hsl_to_rgb(h: float, l: float, s: float) -> tuple[int, int, int]:
+    r, g, b = colorsys.hls_to_rgb(h % 1.0, clamp(l), clamp(s))
+    return (round(r * 255), round(g * 255), round(b * 255))
+
+
+def lift_accent_for_dark(rgb: tuple[int, int, int]) -> tuple[str, str]:
+    """Keep KDE accent hue vivid while guaranteeing crisp contrast on dark/black terminals.
+
+    Returns (accent_hex, border_hex).
+    """
+    r, g, b = (c / 255.0 for c in rgb)
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+
+    if s >= 0.08:
+        vivid_s = clamp(max(s, 0.78), 0.78, 0.94)
+    else:
+        vivid_s = s
+
+    # Target strong readability against #000000 (WCAG contrast >= 6.0 -> luminance >= 0.25)
+    target_l = clamp(l, 0.62, 0.78)
+    accent_rgb = hsl_to_rgb(h, target_l, vivid_s)
+    while relative_luminance(accent_rgb) < 0.25 and target_l < 0.90:
+        target_l += 0.02
+        accent_rgb = hsl_to_rgb(h, target_l, vivid_s)
+
+    # Tinted border derived from the accent hue so panels echo the wallpaper cleanly
+    border_s = clamp(s * 0.45, 0.14, 0.36) if s >= 0.08 else 0.0
+    border_rgb = hsl_to_rgb(h, 0.27, border_s)
+
+    return rgb_to_hex(accent_rgb), rgb_to_hex(border_rgb)
+
+
+def build_theme(rgb: tuple[int, int, int]) -> dict:
+    accent_hex, border_hex = lift_accent_for_dark(rgb)
+    return {
+        "name": "KDE Vivid",
+        "base": "terminal",
+        "light": False,
+        "paintScreen": False,
+        "colors": {
+            "fg": "#f5f7fa",
+            "accent": accent_hex,
+            "border": border_hex,
+            "userFg": "#38bdf8",
+            "agentFg": "#34d399",
+            "addFg": "#4ade80",
+            "addBg": "#0b2b18",
+            "addWordBg": "#14532d",
+            "removeFg": "#fb7185",
+            "removeBg": "#341016",
+            "removeWordBg": "#6b1d28",
+            "lineNumFg": "#6b7280",
+            "toolFg": "#c084fc",
+            "taskFg": "#facc15",
+            "errorFg": "#ff5c5c",
+            "warningFg": "#fb923c",
+            "linkFg": "#60a5fa",
+            "mutedFg": "#a1a1aa",
+            "dimFg": "#71717a",
+            "hoverBg": "#181c22",
+            "searchBg": "#423300",
+            "searchActiveBg": "#7a5c00",
+        },
+        "code": {
+            "keyword": "#f472b6",
+            "string": "#4ade80",
+            "comment": "#7e8a9a",
+            "number": "#fb923c",
+            "type": "#facc15",
+            "func": "#38bdf8",
+            "atom": "#c084fc",
+            "variable": "#f3f4f6",
+            "builtin": "#2dd4bf",
+            "operator": "#fb7185",
+            "meta": "#a78bfa",
+            "property": "#7dd3fc",
+            "tag": "#ff6b6b",
+        },
+    }
+
+
+def write_if_changed(path: Path, content: str) -> bool:
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return False
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".kde-vivid-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def main() -> int:
+    rgb = read_kde_accent()
+    theme = build_theme(rgb)
+    payload = json.dumps(theme, indent=2) + "\n"
+    changed = write_if_changed(THEME_PATH, payload)
+    state = "updated" if changed else "unchanged"
+    print(
+        f"kde-vivid.json {state}: source={rgb_to_hex(rgb)} "
+        f"accent={theme['colors']['accent']} border={theme['colors']['border']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
